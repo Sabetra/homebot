@@ -1325,9 +1325,17 @@ def _render_forecast_suppressed(tools: Any, iban_filter: dict) -> None:
     if not rows:
         return
     st.markdown(_tr("finance_ui.forecast.suppressed_title", "#### Aus der Prognose entfernt (reversibel)"))
+    # Deduplizierung (Fix 2026-10-02, vgl. docs/03_FINANCE_MODULE.md 23.6):
+    # Gleicher Key-Muster wie o. A. (iban, cp) ohne Waehrung. Pro (iban, cp)
+    # ein Restore-Button, um StreamlitDuplicateElementKey zu vermeiden.
+    seen_restore_keys: set = set()
     for r in rows:
         cp = str(r.get("counterparty") or "").strip()
         iban = r.get("iban")
+        dedup_key = (str(iban), cp)
+        if dedup_key in seen_restore_keys:
+            continue
+        seen_restore_keys.add(dedup_key)
         reason = str(r.get("reason") or "").strip()
         label = cp or "—"
         if reason:
@@ -1374,11 +1382,23 @@ def _render_forecast_bills(tools: Any, iban_filter: dict) -> None:
     if bills.get("total_in_window") is not None:
         st.metric(_tr("finance_ui.forecast.bills_total", "Summe im Fenster"), _format_eur(bills["total_in_window"]))
     # AP3: je Zeile reversible Prognose-Unterdrueckung (Write-Tool).
+    # Deduplizierung (Fix 2026-10-02, vgl. docs/03_FINANCE_MODULE.md 23.6):
+    # Die Streamlit-Key basiert auf (iban, counterparty) OHNE Waehrung, waehrend
+    # die Prognose-Gruppen waehrungsspezifisch sein koennen (z.B. ARCOS/VODAFONE
+    # in EUR und CHF). Ohne Dedup erzeugt eine Gegenpartei in zwei Waehrungen zwei
+    # identische Keys -> StreamlitDuplicateElementKey (crashed den ganzen Tab).
+    # Pro (iban, counterparty) gibt es daher genau einen Button; die
+    # Waehrungszeilen bleiben in der Tabelle oben sichtbar.
+    seen_suppress_keys: set = set()
     for b in bills["bills"]:
         cp = b["counterparty"]
         iban = b.get("iban")
         if not iban:
             continue
+        dedup_key = (str(iban), cp)
+        if dedup_key in seen_suppress_keys:
+            continue
+        seen_suppress_keys.add(dedup_key)
         col_info, btn = st.columns([4, 1])
         col_info.caption(
             f"{cp} · {b['next_due']} · {_format_eur(b['amount'])} {b['currency']}"
@@ -1422,11 +1442,20 @@ def _render_forecast_audit(tools: Any, iban_filter: dict) -> None:
         col_t1.metric(_tr("finance_ui.forecast.audit_total_monthly", "Monatsgesamt"), _format_eur(audit["total_monthly"]))
         col_t2.metric(_tr("finance_ui.forecast.audit_total_annual", "Jahresgesamt"), _format_eur(audit["total_annual"]))
     # AP3: je Gruppe reversible Prognose-Unterdrueckung (Write-Tool).
+    # Deduplizierung (Fix 2026-10-02, vgl. docs/03_FINANCE_MODULE.md 23.6):
+    # Audit-Gruppen sind waehrungsspezifisch, der Key basiert auf (iban, cp)
+    # OHNE Waehrung -> gleiche Gegenpartei in zwei Waehrungen erzeugt zwei
+    # identische Keys (StreamlitDuplicateElementKey). Pro (iban, cp) ein Button.
+    seen_audit_keys: set = set()
     for g in audit["groups"]:
         cp = g["counterparty"]
         iban = g.get("iban")
         if not iban:
             continue
+        dedup_key = (str(iban), cp)
+        if dedup_key in seen_audit_keys:
+            continue
+        seen_audit_keys.add(dedup_key)
         col_info, btn = st.columns([4, 1])
         col_info.caption(f"{cp} · {_format_eur(g['monthly_cost'])}/Monat {g['currency']}")
         if btn.button(
@@ -2928,6 +2957,346 @@ def _render_chat_tab() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Sub-Tab: Szenarien (What-if-Engine, Finance SOTA Phase 3)
+# ---------------------------------------------------------------------------
+
+
+def _scenario_assumption_label(kind: str, params: dict | None) -> str:
+    """Menschenlesbare Kurzbeschreibung einer Annahme (pure — testbar)."""
+    p = params if isinstance(params, dict) else {}
+    try:
+        if kind == "income_delta_pct":
+            pct = float(p.get("pct", 0.0))
+            return f"Einkommen {pct:+.1f} %"
+        if kind == "category_monthly_delta_cents":
+            amount = int(p.get("amount_cents", 0)) / 100.0
+            cat = p.get("category_name") or ""
+            suffix = f" ({cat})" if cat else ""
+            return f"{DEFAULT_CURRENCY} {amount:+,.2f}/Monat{suffix}"
+        if kind == "one_off":
+            amount = int(p.get("amount_cents", 0)) / 100.0
+            sign = "-" if p.get("kind") == "expense" else "+"
+            return f"{sign}{DEFAULT_CURRENCY} {abs(amount):,.2f} am {p.get('due_date', '?')}"
+        if kind == "start_balance_override":
+            balance = int(p.get("balance_cents", 0)) / 100.0
+            return f"Startsaldo {DEFAULT_CURRENCY} {balance:,.2f}"
+    except (TypeError, ValueError):
+        pass
+    return str(kind)
+
+
+def _scenario_metric_value(value: object, currency: str = DEFAULT_CURRENCY) -> str:
+    """Formatiert eine Metrik für die Kartenzeile; None => 'n/a'."""
+    if value is None:
+        return "n/a"
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{currency} {float(value):,.2f}"
+    try:
+        return f"{currency} {float(str(value)):,.2f}"
+    except ValueError:
+        return str(value)
+
+
+def _render_scenarios_tab(db: FinanceDB) -> None:
+    """Rendert den Szenarien-Subtab (Phase 3 What-if-Engine).
+
+    Deterministisch: liest/schreibt ausschliesslich ueber die Phase-3-APIs
+    von ``finance.tools.FinanceTools``; keine LLM-Komponente.
+    """
+    st.subheader(_tr("finance_ui.scenarios.subheader", "📊 Szenarien"))
+    st.caption(
+        _tr(
+            "finance_ui.scenarios.caption",
+            "What-If-Simulationen: typisierte Annahmen (Einkommen, Kategorien, Einmalkosten, Startsaldo) werden als Delta auf die Prognose-Baseline angewendet. Deterministisch — gleiche Eingaben liefern bit-gleiche Ausgaben.",
+        )
+    )
+
+    from finance.tools import FinanceTools
+
+    tools = FinanceTools(db)
+
+    # --- Neues Szenario anlegen -------------------------------------------------
+    with st.form("finance_scenario_form"):
+        c1, c2, c3 = st.columns([4, 5, 1])
+        new_name = c1.text_input(
+            _tr("finance_ui.scenarios.name_label", "Name"),
+            key="fin_scen_new_name",
+        )
+        new_desc = c2.text_input(
+            _tr("finance_ui.scenarios.desc_label", "Beschreibung (optional)"),
+            key="fin_scen_new_desc",
+        )
+        created = c3.form_submit_button(_tr("finance_ui.scenarios.create_button", "➕ Anlegen"))
+
+    if created:
+        name_val = str(new_name or "").strip()
+        if not name_val:
+            st.error(_tr("finance_ui.scenarios.name_required", "Bitte einen Szenario-Namen eingeben."))
+        else:
+            res = tools.create_scenario({"name": name_val, "description": str(new_desc or "").strip()})
+            if res.get("success"):
+                st.success(
+                    _tr("finance_ui.scenarios.created_ok", "Szenario angelegt: {name}", name=name_val)
+                )
+                st.session_state.pop("fin_scen_draft_sid", None)
+                st.rerun()
+            else:
+                st.error(_tr("finance_ui.scenarios.create_error", "Anlegen fehlgeschlagen: {error}", error=res.get("error")))
+
+    # --- Szenario-Auswahl -------------------------------------------------------
+    lst = tools.list_scenarios({})
+    if not lst.get("success"):
+        st.error(lst.get("error") or _tr("finance_ui.scenarios.list_error", "Szenarien konnten nicht geladen werden."))
+        return
+    scenarios: list[dict] = lst.get("scenarios") or []
+
+    if not scenarios:
+        st.info(_tr("finance_ui.scenarios.none", "Noch keine Szenarien angelegt — oben ein neues anlegen und Annahmen hinzufügen."))
+        return
+
+    options = [f"{s['name']} (#{s['id']})" for s in scenarios]
+    sel_label = st.selectbox(
+        _tr("finance_ui.scenarios.select_label", "Szenario"),
+        options,
+        key="fin_scen_select",
+    )
+    selected: dict | None = next((s for s in scenarios if f"{s['name']} (#{s['id']})" == sel_label), None)
+
+    # --- Annahmen-Editor --------------------------------------------------------
+    st.markdown(_tr("finance_ui.scenarios.assumptions_title", "### Annahmen"))
+    sid = int(selected["id"])  # type: ignore[index]
+    draft_key_sid = f"fin_scen_draft_{sid}"
+
+    if st.session_state.get(draft_key_sid) is None:
+        st.session_state[draft_key_sid] = [dict(e) for e in (selected.get("assumptions") or [])]  # type: ignore[union-attr]
+    draft: list[dict] = st.session_state[draft_key_sid]
+
+    if not draft:
+        st.caption(_tr("finance_ui.scenarios.assumptions_none", "Keine Annahmen — die Simulation zeigt dann nur die Baseline."))
+
+    for idx, entry in enumerate(draft):
+        kind = str(entry.get("kind"))
+        params = entry.get("params") if isinstance(entry.get("params"), dict) else {}
+        with st.container(border=True):
+            row1, row2 = st.columns([8, 1])
+            row1.markdown(f"`{kind}` — {_scenario_assumption_label(kind, params)}")
+            if row2.button(
+                _tr("finance_ui.scenarios.remove_row", "🗑️"),
+                key=f"fin_scen_del_{sid}_{idx}",
+            ):
+                draft.pop(idx)
+                st.session_state[draft_key_sid] = draft
+                st.rerun()
+
+    # --- Annahmen hinzufügen ----------------------------------------------------
+    with st.expander(_tr("finance_ui.scenarios.add_expander", "➕ Annahme hinzufügen"), expanded=False):
+        add_kind = st.selectbox(
+            _tr("finance_ui.scenarios.kind_label", "Art der Annahme"),
+            ["income_delta_pct", "category_monthly_delta_cents", "one_off", "start_balance_override"],
+            key="fin_scen_add_kind",
+        )
+
+        # Defaults fuer alle Zweige (nur der gewaehlte wird gesetzt) — Typsicherheit.
+        pct = 0.0
+        cats: list = []
+        sel_cat_name = ""
+        delta_amount = 0.0
+        oo_subkind = "expense"
+        oo_amount = 500.0
+        oo_date = date.today()
+        sb_amount = 0.0
+
+        if add_kind == "income_delta_pct":
+            pct = st.number_input(
+                _tr("finance_ui.scenarios.income_pct_label", "Einkommensänderung in % (z.B. -20 oder +30)"),
+                min_value=-90.0, max_value=500.0, value=0.0, step=1.0, key="fin_scen_add_pct",
+            )
+        elif add_kind == "category_monthly_delta_cents":
+            cats = db.list_categories()
+            cat_options = ["— (ohne Kategorie) —"] + [c.name for c in cats] if cats else []
+            sel_cat_name = st.selectbox(
+                _tr("finance_ui.scenarios.cat_label", "Kategorie (optional)"),
+                cat_options or ["—"], key="fin_scen_add_cat",
+            )
+            delta_amount = st.number_input(
+                _tr("finance_ui.scenarios.delta_amount_label", "Monatlicher Delta-Betrag in {currency} (positiv = Ersparnis, negativ = Mehrkosten)", currency=DEFAULT_CURRENCY),
+                min_value=-100000.0, max_value=100000.0, value=0.0, step=50.0, key="fin_scen_add_delta",
+            )
+        elif add_kind == "one_off":
+            oo_cols = st.columns([2, 3, 2])
+            oo_subkind = oo_cols[0].selectbox(
+                _tr("finance_ui.scenarios.oneoff_dir_label", "Richtung"), ["expense", "income"], key="fin_scen_oo_kind"
+            )
+            oo_amount = oo_cols[1].number_input(
+                _tr("finance_ui.scenarios.oneoff_amount_label", "Betrag in {currency} (positiv)", currency=DEFAULT_CURRENCY),
+                min_value=0.0, value=500.0, step=50.0, key="fin_scen_oo_amount",
+            )
+            oo_date = oo_cols[2].date_input(
+                _tr("finance_ui.scenarios.oneoff_due_label", "Fällig am"),
+                value=date.today(), key="fin_scen_oo_date",
+            )
+        else:  # start_balance_override
+            sb_amount = st.number_input(
+                _tr("finance_ui.scenarios.startbal_label", "Startsaldo in {currency} (ersetzt den abgeleiteten Wert)", currency=DEFAULT_CURRENCY),
+                min_value=-1000000.0, max_value=10000000.0, value=0.0, step=500.0, key="fin_scen_add_sb",
+            )
+
+        add_clicked = st.button(_tr("finance_ui.scenarios.add_button", "➕ Hinzufügen"), key=f"fin_scen_add_btn_{sid}")
+        if add_clicked:
+            from finance.db_schema import _to_cents
+
+            new_entry: dict | None = None
+            error_text: str | None = None
+            try:
+                if add_kind == "income_delta_pct":
+                    if not (-90.0 <= float(pct) <= 500.0):
+                        raise ValueError("pct out of range")
+                    new_entry = {"kind": "income_delta_pct", "params": {"pct": round(float(pct), 2)}}
+                elif add_kind == "category_monthly_delta_cents":
+                    cents = _to_cents(delta_amount)
+                    if not isinstance(cents, int) or cents == 0:
+                        raise ValueError("amount must be non-zero")
+                    params_new: dict = {"amount_cents": cents}
+                    sel_cat = next((c for c in cats if c.name == sel_cat_name), None) if cats else None
+                    if sel_cat is not None and int(sel_cat.id) > 0:
+                        params_new["category_id"] = int(sel_cat.id)
+                        params_new["category_name"] = str(sel_cat.name)
+                    new_entry = {"kind": "category_monthly_delta_cents", "params": params_new}
+                elif add_kind == "one_off":
+                    cents_oo = _to_cents(oo_amount)
+                    if not isinstance(cents_oo, int) or cents_oo <= 0:
+                        raise ValueError("amount must be positive")
+                    new_entry = {
+                        "kind": "one_off",
+                        "params": {"kind": str(oo_subkind), "amount_cents": cents_oo, "due_date": oo_date.strftime("%Y-%m-%d")},
+                    }
+                else:  # start_balance_override
+                    new_entry = {
+                        "kind": "start_balance_override",
+                        "params": {"balance_cents": _to_cents(sb_amount)},
+                    }
+            except (TypeError, ValueError) as exc:
+                error_text = str(exc)
+
+            if new_entry is not None:
+                draft.append(new_entry)
+                st.session_state[draft_key_sid] = draft
+                st.rerun()
+            else:
+                st.error(_tr("finance_ui.scenarios.add_error", "Annahme ungültig: {error}", error=error_text or "?"))
+
+    # --- Speichern / Löschen ------------------------------------------------------
+    act1, act2, _spacer = st.columns([3, 3, 5])
+    if act1.button(_tr("finance_ui.scenarios.save_button", "💾 Annahmen speichern"), key=f"fin_scen_save_{sid}"):
+        save_res = tools.set_scenario_assumptions({"scenario_id": sid, "assumptions": draft})
+        if save_res.get("success"):
+            st.success(_tr("finance_ui.scenarios.saved_ok", "Annahmen gespeichert ({count}).", count=len(draft)))
+            st.rerun()
+        else:
+            st.error(_tr("finance_ui.scenarios.save_error", "Speichern fehlgeschlagen: {error}", error=save_res.get("error")))
+
+    if act2.button(
+        _tr("finance_ui.scenarios.delete_button", "🗑️ Szenario löschen"), key=f"fin_scen_delete_{sid}"
+    ):
+        del_res = tools.delete_scenario({"scenario_id": sid})
+        if del_res.get("success"):
+            st.session_state.pop(draft_key_sid, None)
+            st.success(_tr("finance_ui.scenarios.deleted_ok", "Szenario gelöscht."))
+            st.rerun()
+        else:
+            st.error(_tr("finance_ui.scenarios.delete_error", "Löschen fehlgeschlagen: {error}", error=del_res.get("error")))
+
+    # --- Simulation ---------------------------------------------------------------
+    st.markdown(_tr("finance_ui.scenarios.sim_title", "### Simulation"))
+    sim_cols = st.columns([2, 3])
+    horizon = int(sim_cols[0].number_input(
+        _tr("finance_ui.scenarios.horizon_label", "Horizont (Monate)"),
+        min_value=1, max_value=24, value=6, step=1, key=f"fin_scen_horizon_{sid}",
+    ))
+
+    accounts = db.list_accounts() or []
+    iban_options: list[tuple[str, str | None]] = [(_tr("finance_ui.scenarios.all_accounts", "Alle Konten"), None)]
+    for acct in accounts:
+        if getattr(acct, "iban", None):
+            label = f"{getattr(acct, 'name', '?')} ({getattr(acct, 'currency', '?')})"
+            iban_options.append((label, str(getattr(acct, "iban"))))
+    sel_acct_label = sim_cols[1].selectbox(
+        _tr("finance_ui.scenarios.account_label", "Konto (bei mehreren Währungen)"),
+        [o[0] for o in iban_options], key=f"fin_scen_account_{sid}",
+    )
+    selected_iban: str | None = next((ib for lab, ib in iban_options if lab == sel_acct_label), None)
+
+    if st.button(_tr("finance_ui.scenarios.simulate_button", "📈 Simulieren"), key=f"fin_scen_sim_{sid}"):
+        sim_params: dict[str, object] = {"scenario_id": sid, "forecast_months": horizon}
+        if selected_iban is not None:
+            sim_params["iban"] = selected_iban
+        sim_res = tools.run_scenario_simulation(sim_params)
+
+        if not sim_res.get("success"):
+            err_class = str(sim_res.get("error_class") or "")
+            st.error(_tr("finance_ui.scenarios.sim_error", "Simulation fehlgeschlagen: {error}", error=sim_res.get("error")))
+            if err_class == "multi_currency":
+                currencies = ", ".join(str(c) for c in (sim_res.get("currencies") or []))
+                st.warning(
+                    _tr("finance_ui.scenarios.multi_hint", "Mehrere Währungen gefunden ({cur}) — bitte ein konkretes Konto auswählen.", cur=currencies)
+                )
+            return
+
+        months_base: list[dict] = sim_res.get("months_base") or []
+        months_scen: list[dict] = sim_res.get("months_scenario") or []
+        metrics: dict[str, object] = sim_res.get("metrics") or {}
+
+        # Metrik-Karten (nur wenn Saldo-Pfad bekannt)
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric(_tr("finance_ui.scenarios.m_end_base", "Endsaldo Baseline"), _scenario_metric_value(metrics.get("end_balance_base")))
+        m2.metric(_tr("finance_ui.scenarios.m_end_scen", "Endsaldo Szenario"), _scenario_metric_value(metrics.get("end_balance_scenario")))
+        delta_cents = metrics.get("delta_cents")
+        if isinstance(delta_cents, (int, float)):
+            m3.metric(
+                _tr("finance_ui.scenarios.m_delta", "Delta"),
+                f"{DEFAULT_CURRENCY} {float(delta_cents) / 100.0:+,.2f}",
+            )
+        else:
+            m3.metric(_tr("finance_ui.scenarios.m_delta", "Delta"), "n/a")
+        below_zero = metrics.get("months_below_zero")
+        if isinstance(below_zero, int):
+            m4.metric(
+                _tr("finance_ui.scenarios.m_negative_months", "Monate unter 0"),
+                str(int(below_zero)),
+                delta="⚠️" if below_zero > 0 else None,
+            )
+        else:
+            m4.metric(_tr("finance_ui.scenarios.m_negative_months", "Monate unter 0"), "n/a")
+
+        beyond = metrics.get("one_off_beyond_horizon")
+        if isinstance(beyond, int) and beyond > 0:
+            st.warning(
+                _tr("finance_ui.scenarios.beyond_horizon_warn", "{n} Einmalkosten liegen außerhalb des Horizonts und wurden nicht angewendet.", n=beyond)
+            )
+
+        # Chart: Net vs Szenario-Net (+ Saldo-Pfade falls vorhanden)
+        import plotly.graph_objects as go  # noqa: PLC0415
+
+        labels = [str(m.get("month", "")) for m in months_scen]
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(
+            x=labels, y=[float(m.get("net", 0.0)) for m in months_scen], name="Net (Baseline)", line=dict(color="#3498db"),
+        ))
+        fig.add_trace(go.Scatter(
+            x=labels, y=[float(m.get("net_scenario", 0.0)) for m in months_scen], name="Net (Szenario)", line=dict(color="#e67e22"),
+        ))
+        if any("balance" in m for m in months_base) and any("balance_scenario" in m for m in months_scen):
+            fig.add_trace(go.Scatter(
+                x=labels, y=[float(m.get("balance", 0.0)) for m in months_scen], name=f"Saldo (Baseline)", line=dict(color="#95a5a6", dash="dot"),
+            ))
+            fig.add_trace(go.Scatter(
+                x=labels, y=[float(m.get("balance_scenario", 0.0)) for m in months_scen], name=f"Saldo (Szenario)", line=dict(color="#2ecc71", dash="dash"),
+            ))
+        fig.update_layout(yaxis_title=DEFAULT_CURRENCY, title=_tr("finance_ui.scenarios.chart_title", "Baseline vs. Szenario"))
+        st.plotly_chart(fig, width='stretch')
+
+
+# ---------------------------------------------------------------------------
 # Public entry
 # ---------------------------------------------------------------------------
 
@@ -2962,6 +3331,7 @@ def render_finance_tab() -> None:
             _tr("finance_ui.tabs.transfers", "🔁 Transfers"),
             _tr("finance_ui.tabs.analytics", "📊 Auswertungen"),
             _tr("finance_ui.tabs.forecast", "📈 Prognosen"),
+            _tr("finance_ui.tabs.scenarios", "📊 Szenarien"),
             _tr("finance_ui.tabs.transactions", "📋 Buchungen"),
         ]
     )
@@ -2984,6 +3354,8 @@ def render_finance_tab() -> None:
     with sub_tabs[8]:
         _render_forecast_tab(db)
     with sub_tabs[9]:
+        _render_scenarios_tab(db)
+    with sub_tabs[10]:
         _render_transactions_tab(db)
 
 

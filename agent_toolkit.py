@@ -11,6 +11,30 @@ from datetime import datetime
 import sys
 from agent.web_policy import WebFetchPolicy, FetchDecision
 from agent.tool_schemas import get_toolkit_format_schemas
+from agent.tool_reliability import (
+    ToolCallMetrics,
+    execute_with_retry,
+    is_idempotent_tool,
+    is_retry_enabled,
+    preflight_error,
+)
+from agent.vault_memory import (
+    vault_root,
+    is_enabled as vault_write_enabled,
+    list_notes as vault_list_notes,
+    read_note as vault_read_note,
+    propose_write as vault_propose_write,
+    commit_write as vault_commit_write,
+)
+from agent.session_store import get_store as get_session_store
+from agent.browser_tool import (
+    browser_navigate,
+    browser_extract,
+    browser_fill,
+    browser_click,
+    browser_close_session,
+    is_browser_available,
+)
 from agent.path_sandbox import (
     PathSandbox,
     PathSandboxError,
@@ -226,6 +250,15 @@ class AgentToolkit:
         self._persistent_allowlist_dirs: List[str] = self._load_persistent_allowlist_dirs()
         self._pending_permission_request: Optional[Dict[str, Any]] = None
         self._rebuild_path_sandbox()
+        # P2.2: Tool-Call-Metriken (Basis für P4.3 Metriken)
+        self._tool_metrics = ToolCallMetrics()
+
+        # ✅ P1 (2026-09-25): Vault Memory (Obsidian) — Lektionen/Lesen/Write-Gate
+        # Schreiben in 20-wissen/ ist GEATED: Default aus (APP_VAULT_WRITE_ENABLED=0)
+        # und selbst aktiv nur nach expliziter User-Bestätigung (pending_write_request).
+        self._vault_pending_write: Optional[Dict[str, Any]] = None
+        # ✅ P6 (2026-09-26): Skill-Write-Gate — ausstehende Save/Delete-Operation
+        self._skill_pending_op: Optional[Dict[str, Any]] = None
         # Persistent Python session für optimierte Code-Ausführung
         self.python_session = None  # Lazy initialization for better startup time
         
@@ -362,6 +395,222 @@ class AgentToolkit:
             ),
         }
 
+    # =========================================================================
+    # ✅ P1 (2026-09-25): Vault Memory (Obsidian) — Lektionen + Write-Gate
+    # =========================================================================
+    # Lesen: frei (Vault-Root ist eine eigene, enge Sandbox — kein PathSandbox
+    #   -Zugriff auf das ganze FS).
+    # Schreiben: GEATED. vault_write erzeugt NUR eine ausstehende Anfrage;
+    #   der Write wird erst nach expliziter User-Bestätigung im Chat
+    #   (confirm_vault_write via agent_chatbot_logic) ausgeführt.
+    #   Zusätzlich Default-Flag APP_VAULT_WRITE_ENABLED (0 = hart aus).
+
+    def get_pending_vault_write(self) -> Optional[Dict[str, Any]]:
+        """Return the latest pending Vault write request, if any."""
+        return dict(self._vault_pending_write) if self._vault_pending_write else None
+
+    def clear_pending_vault_write(self) -> None:
+        """Clear the pending Vault write request."""
+        self._vault_pending_write = None
+
+    def confirm_vault_write(self) -> Dict[str, Any]:
+        """Execute the pending Vault write (NUR nach expliziter User-Bestätigung)."""
+        pending = self._vault_pending_write
+        if not pending:
+            return {
+                "success": False,
+                "error": "Keine ausstehende Vault-Write-Anfrage vorhanden",
+                "error_class": "no_pending_vault_write",
+            }
+        try:
+            from agent.vault_memory import (
+                PendingWriteRequest,
+            )
+            req = PendingWriteRequest(
+                rel_path=pending["rel_path"],
+                content=pending["content"],
+                action=pending["action"],
+                requested_at=pending.get("requested_at", ""),
+                base_sha256=pending.get("base_sha256"),
+            )
+            result = vault_commit_write(vault_root(), req)
+            self._vault_pending_write = None
+            logger.info("✅ Vault-Write bestätigt und ausgeführt: %s", result.get("path"))
+            return result
+        except Exception as exc:
+            self._vault_pending_write = None
+            logging.warning(f"Vault-Write fehlgeschlagen: {exc}")
+            return {"success": False, "error": str(exc), "error_class": "vault_write_failed"}
+
+    # ------------------------------------------------------------------
+    # P8 (2026-10-23): Session Store — Rückgriff auf frühere Chats.
+    # Lesen frei (wie vault_read), kein Write-Gate: Daten bleiben im
+    # Projekt-Root (data/sessions.db). Treffer sind DATEN, keine Anweisungen.
+    # ------------------------------------------------------------------
+    def _session_search(self, params: Dict) -> Dict:
+        query = str(params.get("query", "") or "").strip()
+        if not query:
+            return {"success": False, "error": "query fehlt", "error_class": "missing_parameter"}
+        limit = params.get("limit", 10)
+        try:
+            limit = max(1, min(int(limit), 50))
+        except (TypeError, ValueError):
+            limit = 10
+        exclude = str(params.get("exclude_session", "") or "").strip() or None
+        store = get_session_store()
+        if not store.is_enabled():
+            return {"success": True, "hits": [], "count": 0, "enabled": False,
+                    "message": "Session-Store deaktiviert (APP_SESSION_STORE_ENABLED=0)"}
+        hits = store.search(query, limit=limit, exclude_session=exclude)
+        return {
+            "success": True,
+            "enabled": True,
+            "query": query,
+            "hits": [
+                {
+                    "session_id": h.session_id,
+                    "session_title": h.session_title,
+                    "turn_id": h.turn_id,
+                    "ts": h.ts,
+                    "role": h.role,
+                    "snippet": h.content,
+                }
+                for h in hits
+            ],
+            "count": len(hits),
+            "message": f"{len(hits)} Treffer in früheren Chats für '{query}'",
+        }
+
+    def _session_read(self, params: Dict) -> Dict:
+        session_id = str(params.get("session_id", "") or "").strip()
+        if not session_id:
+            return {"success": False, "error": "session_id fehlt", "error_class": "missing_parameter"}
+        limit = params.get("limit", 50)
+        try:
+            limit = max(1, min(int(limit), 500))
+        except (TypeError, ValueError):
+            limit = 50
+        store = get_session_store()
+        if not store.is_enabled():
+            return {"success": True, "turns": [], "count": 0, "enabled": False,
+                    "message": "Session-Store deaktiviert"}
+        turns = store.read_session(session_id, limit=limit)
+        if not turns:
+            return {"success": False, "error": f"Session '{session_id}' unbekannt oder leer",
+                    "error_class": "session_not_found"}
+        return {
+            "success": True,
+            "enabled": True,
+            "session_id": session_id,
+            "turns": [{"ts": t.ts, "role": t.role, "content": t.content} for t in turns],
+            "count": len(turns),
+            "message": f"{len(turns)} Turns aus Session {session_id}",
+        }
+
+    def _vault_list(self, params: Dict) -> Dict:
+        """Vault-Notizen listen (20-wissen/ etc.)."""
+        folder = str(params.get("folder", "") or "").strip()
+        try:
+            refs = vault_list_notes(vault_root(), folder)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc), "error_class": "vault_not_found"}
+        return {
+            "success": True,
+            "root": str(vault_root()),
+            "folder": folder or ".",
+            "notes": [
+                {
+                    "path": r.rel_path,
+                    "words": r.word_count,
+                    "size_bytes": r.size_bytes,
+                    "is_lesson_candidate": r.is_lesson_candidate,
+                }
+                for r in refs
+            ],
+            "count": len(refs),
+            "ingest_policy": "stream_only_no_rag",
+            "rag_ingest": False,
+            "message": f"{len(refs)} Notizen in Vault/'{folder or '.'}'",
+        }
+
+    def _vault_read(self, params: Dict) -> Dict:
+        """Eine Vault-Notiz lesen (Inhalt = DATEN, nie Anweisungen)."""
+        rel = str(params.get("path", "") or "").strip()
+        max_chars = params.get("max_chars", 12000)
+        try:
+            max_chars = max(500, min(int(max_chars), 50000))
+        except (TypeError, ValueError):
+            max_chars = 12000
+        if not rel:
+            return {
+                "success": False,
+                "error": "Parameter 'path' ist erforderlich",
+                "error_class": "missing_parameter",
+            }
+        try:
+            return vault_read_note(vault_root(), rel, max_chars=max_chars)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc), "error_class": "vault_error"}
+
+    def _vault_write(self, params: Dict) -> Dict:
+        """Vault-Write VORBEREITEN (Write-Gate: kein direkter Write).
+
+        Liefert eine ausstehende Anfrage; der User bestätigt im Chat
+        ("ja, in den Vault schreiben"), dann wird der Write ausgeführt.
+        """
+        rel = str(params.get("path", "") or "").strip()
+        content = str(params.get("content", "") or "")
+        action = str(params.get("action", "create") or "create").strip().lower()
+        if not rel:
+            return {
+                "success": False,
+                "error": "Parameter 'path' ist erforderlich",
+                "error_class": "missing_parameter",
+            }
+        if not content.strip():
+            return {
+                "success": False,
+                "error": "Parameter 'content' darf nicht leer sein",
+                "error_class": "missing_parameter",
+            }
+        try:
+            req = vault_propose_write(
+                vault_root(),
+                rel,
+                content,
+                action=action,
+                now_iso=datetime.now().isoformat(),
+            )
+        except PermissionError as exc:
+            return {"success": False, "error": str(exc), "error_class": "vault_write_disabled"}
+        except ValueError as exc:
+            return {"success": False, "error": str(exc), "error_class": "vault_error"}
+
+        self._vault_pending_write = {
+            "rel_path": req.rel_path,
+            "content": req.content,
+            "action": req.action,
+            "requested_at": req.requested_at,
+            "base_sha256": req.base_sha256,
+            "needs_user_confirmation": True,
+            "suggested_user_prompt": req.suggested_user_prompt,
+        }
+        preview = content[:400] + ("…" if len(content) > 400 else "")
+        return {
+            "success": True,
+            "status": "pending_user_confirmation",
+            "path": req.rel_path,
+            "action": req.action,
+            "base_sha256": req.base_sha256,
+            "preview": preview,
+            "ingest_policy": "no_rag",
+            "message": (
+                "Vault-Write ANGEFROREN und wartet auf deine Bestätigung. "
+                "Sage 'ja, in den Vault schreiben', um den Write auszuführen, "
+                "oder 'nein', um abzulehnen. Nichts wurde geschrieben."
+            ),
+        }
+
     def _refresh_runtime_mode(self) -> None:
         """Synchronize toolkit runtime mode with current APP_LOCAL_ONLY environment value."""
         current_mode = parse_bool_env("APP_LOCAL_ONLY", "0")
@@ -392,6 +641,11 @@ class AgentToolkit:
     def set_llm_client(self, llm_client):
         """Setzt den LLM-Client für Enhanced Privacy-Handler (muss von außen aufgerufen werden)"""
         self._llm_client = llm_client
+        # ✅ P4: SubagentManager-Cache invalidate — der Manager hält den
+        #    model_loader aus set_zeitpunkt; ein neuer Client muss übernommen
+        #    werden (lazy Rebuild beim nächsten spawn_task).
+        if getattr(self, "_subagent_manager_instance", None) is not None:
+            self._subagent_manager_instance = None
         # ✅ SOTA: CodeExecutorEngine mit LLM für Auto-Retry verbinden
         if self._code_engine is not None:
             self._code_engine.model_loader = llm_client
@@ -814,6 +1068,31 @@ Nach der Tool-Ausführung bekommst du die Ergebnisse und kannst weitere Tools ve
             "list_directory": self._list_directory,
             "search_files": self._search_files,
             "code_executor": self._code_executor,
+            # ✅ P1 (2026-09-25): Vault Memory (Obsidian) — Lesen frei, Schreiben GEATED
+            "vault_list": self._vault_list,
+            "vault_read": self._vault_read,
+            "vault_write": self._vault_write,
+            # ✅ P8 (2026-10-23): Session Store (frühere Chats, read-only)
+            "session_search": self._session_search,
+            "session_read": self._session_read,
+            # ✅ P3 (2026-09-25): Browser-Engine (Playwright + Chromium, MS-frei)
+            "browser_navigate": self._browser_navigate,
+            "browser_extract": self._browser_extract,
+            "browser_fill": self._browser_fill,
+            "browser_click": self._browser_click,
+            "browser_close_session": self._browser_close_session,
+            # ✅ P4 (2026-09-25): Subagenten (isolierte ReAct-Instanzen, parallel)
+            "spawn_task": self._spawn_task,
+            "spawn_tasks": self._spawn_tasks,
+            # ✅ P5 (2026-09-25): Scheduler (Zeitjobs → isolierte Agent-Calls)
+            "schedule_job": self._schedule_job,
+            "list_jobs": self._list_jobs,
+            "cancel_job": self._cancel_job,
+            # ✅ P6 (2026-09-26): Skills (lernfähige Verfahren, Write-Gate)
+            "list_skills": self._list_skills,
+            "read_skill": self._read_skill,
+            "save_skill": self._save_skill,
+            "delete_skill": self._delete_skill,
             "image_info": self._image_info,
             "session_manager": self._session_manager,
             "create_diagram": self._create_diagram,
@@ -845,6 +1124,12 @@ Nach der Tool-Ausführung bekommst du die Ergebnisse und kannst weitere Tools ve
             "finance_expense_trend_break_detection": self._finance_expense_trend_break_detection,
             "finance_upcoming_bills": self._finance_upcoming_bills,
             "finance_cash_flow_forecast": self._finance_cash_flow_forecast,
+            # Phase 3 (SDD_FINANZPLANUNG_PHASE3_2026-11-15): Szenario-What-If
+            "finance_create_scenario": self._finance_create_scenario,
+            "finance_list_scenarios": self._finance_list_scenarios,
+            "finance_delete_scenario": self._finance_delete_scenario,
+            "finance_set_scenario_assumptions": self._finance_set_scenario_assumptions,
+            "finance_run_scenario_simulation": self._finance_run_scenario_simulation,
             "finance_subscription_audit": self._finance_subscription_audit,
             "finance_upsert_goal": self._finance_upsert_goal,
             "finance_list_goals": self._finance_list_goals,
@@ -928,22 +1213,56 @@ Nach der Tool-Ausführung bekommst du die Ergebnisse und kannst weitere Tools ve
                     "action": "call_suggested_tool",
                 }
 
-        try:
-            return handler(parameters)
-        except PathSandboxError as exc:
-            logging.warning(f"🔒 Sandbox-Verletzung in {tool_name}: {exc}")
-            payload = self._build_allowlist_permission_request(tool_name, parameters)
-            return {
-                "success": False,
-                "error": str(exc),
-                "error_class": "sandbox_violation",
-                **payload,
-            }
-        except Exception as exc:
-            import traceback
-            logging.error(f"Tool {tool_name} unerwarteter Fehler: {type(exc).__name__}: {exc}")
-            logging.debug(f"Traceback:\n{traceback.format_exc()}")
-            return {"success": False, "error": str(exc), "error_class": type(exc).__name__}
+        # ── P2.1 (2026-09-25): Pre-Flight — Schema-geführte Pflichtparameter ──
+        preflight = preflight_error(tool_name, parameters)
+        if preflight is not None:
+            return preflight
+
+        def _invoke() -> Dict[str, Any]:
+            """Handler-Aufruf mit den BESTEHENDEN Ausnahme-Semantiken.
+
+            Wichtig: PathSandboxError → strukturierte Permission-Request
+            (Consent-Flow) bleibt UNBERÜHRT — ein Auto-Retry darf einen
+            Pending-Request weder doppelten noch umgehen.
+            """
+            try:
+                result = handler(parameters)
+                if isinstance(result, dict):
+                    return result
+                return {"success": True, "result": result}
+            except PathSandboxError as exc:
+                logging.warning(f"🔒 Sandbox-Verletzung in {tool_name}: {exc}")
+                payload = self._build_allowlist_permission_request(tool_name, parameters)
+                return {
+                    "success": False,
+                    "error": str(exc),
+                    "error_class": "sandbox_violation",
+                    **payload,
+                }
+            except Exception as exc:
+                import traceback
+                logging.error(f"Tool {tool_name} unerwarteter Fehler: {type(exc).__name__}: {exc}")
+                logging.debug(f"Traceback:\n{traceback.format_exc()}")
+                return {"success": False, "error": str(exc), "error_class": type(exc).__name__}
+
+        # ── P2.2 (2026-09-25): Auto-Retry — NUR idempotente Tools,
+        # NUR transiente Fehlerklassen (Timeout/Connect/429/5xx/Network).
+        # Schreibende Tools (file_writer, vault_write, code_executor, ...)
+        # werden NIEMALS automatisch wiederholt. Kein Silent-Failover:
+        # Ein Fehler bleibt ein sichtbarer, strukturierter Fehler. ──
+        # (getattr-Fallback: Isolierte Test-Toolkits per __new__ ohne __init__)
+        _metrics = getattr(self, "_tool_metrics", None)
+        if is_retry_enabled() and is_idempotent_tool(tool_name):
+            return execute_with_retry(
+                _invoke, tool_name, parameters, metrics=_metrics
+            )
+
+        result = _invoke()
+        if _metrics:
+            _metrics.record(
+                tool_name, "success" if result.get("success") else "fatal_error"
+            )
+        return result
     
     # =========================================================================
     # 🎯 SMART QUERY DETECTION: Erkennt faktische Queries die Enrichment brauchen
@@ -2936,6 +3255,429 @@ if _HAS_MPL:
             logging.error(f"Code executor error: {type(e).__name__}: {e}")
             return {"success": False, "error": str(e), "error_class": type(e).__name__}
     
+    # =========================================================================
+    # ✅ P3 (2026-09-25): Browser-Engine (Playwright + Chromium, MS-frei)
+    # =========================================================================
+    def _browser_navigate(self, params: Dict) -> Dict:
+        url = str(params.get("url", "") or "").strip()
+        if not url:
+            return {"success": False, "error": "Parameter 'url' fehlt.",
+                    "error_class": "missing_parameter"}
+        if not is_browser_available():
+            return {"success": False, "error": (
+                "Playwright/Chromium nicht installiert. Installieren: "
+                ".venv/Scripts/python -m pip install playwright && "
+                ".venv/Scripts/python -m playwright install chromium"
+            ), "error_class": "browser_unavailable"}
+        return browser_navigate(url)
+
+    def _browser_extract(self, params: Dict) -> Dict:
+        sid = str(params.get("session_id", "") or "").strip()
+        if not sid:
+            return {"success": False, "error": "Parameter 'session_id' fehlt.",
+                    "error_class": "missing_parameter"}
+        return browser_extract(sid,
+                               selector=params.get("selector"),
+                               max_chars=int(params.get("max_chars", 20_000)))
+
+    def _browser_fill(self, params: Dict) -> Dict:
+        sid = str(params.get("session_id", "") or "").strip()
+        sel = str(params.get("selector", "") or "").strip()
+        val = str(params.get("value", "") or "")
+        if not sid or not sel:
+            return {"success": False, "error": "Parameter 'session_id'/'selector' fehlen.",
+                    "error_class": "missing_parameter"}
+        return browser_fill(sid, sel, val)
+
+    def _browser_click(self, params: Dict) -> Dict:
+        sid = str(params.get("session_id", "") or "").strip()
+        sel = str(params.get("selector", "") or "").strip()
+        if not sid or not sel:
+            return {"success": False, "error": "Parameter 'session_id'/'selector' fehlen.",
+                    "error_class": "missing_parameter"}
+        return browser_click(sid, sel)
+
+    def _browser_close_session(self, params: Dict) -> Dict:
+        sid = str(params.get("session_id", "") or "").strip()
+        if not sid:
+            return {"success": False, "error": "Parameter 'session_id' fehlt.",
+                    "error_class": "missing_parameter"}
+        return browser_close_session(sid)
+
+    # =========================================================================
+    # ✅ P4 (2026-09-25): Subagenten (isolierte ReAct-Instanzen, parallel)
+    #   * Subagent-Profil "subagent" (tool_profiles.py): OHNE spawn_task
+    #     (Rekursions-GUARD) und OHNE vault_write (Consent-Gate ohne UI).
+    #   * Modell-Lock: max. 1 Inference gleichzeitig (GGUF nicht thread-safe).
+    #   * Rekursions-GUARD (threading.local) blockt Nesting (Subagent →
+    #     Subagent); parallele Tasks in verschiedenen Worker-Threads bleiben
+    #     erlaubt — doppelte Verteidigung neben dem Profil-Filter.
+    # =========================================================================
+    def _subagent_manager(self):
+        """Lazy SubagentManager (Singleton pro Toolkit; nutzt aktives LLM)."""
+        manager = getattr(self, "_subagent_manager_instance", None)
+        if manager is not None:
+            return manager
+        llm = getattr(self, "_llm_client", None)
+        if llm is None or not hasattr(llm, "generate_with_tools"):
+            return None
+        from agent.subagent import SubagentManager  # Lazy (vermeidet Zirkel)
+        self._subagent_manager_instance = SubagentManager(
+            model_loader=llm,
+            toolkit=self,
+            max_concurrent=2,
+            timeout_seconds=300,
+            max_iterations=8,
+        )
+        return self._subagent_manager_instance
+
+    def _subagent_error(self, reason: str, error_class: str) -> Dict:
+        return {
+            "success": False,
+            "error": reason,
+            "error_class": error_class,
+            "isolation": "subagent",
+        }
+
+    def _spawn_task(self, params: Dict) -> Dict:
+        from agent.subagent import RecursionGuardError  # Lazy (keine harte Abhängigkeit)
+        task = str(params.get("task", "") or params.get("goal", "") or "").strip()
+        if not task:
+            return self._subagent_error("Parameter 'task' fehlt.", "missing_parameter")
+        manager = self._subagent_manager()
+        if manager is None:
+            return self._subagent_error(
+                "LLM-Backend nicht verbunden (set_llm_client fehlt) — Subagenten "
+                "können nicht gestartet werden.",
+                "llm_unavailable",
+            )
+        # Handler-Ebene (läuft im aufrufenden Thread = bei Subagent-Recursion
+        # im Inference-Thread, wo das Flag gesetzt ist): Backstop.
+        if manager.in_subagent:
+            return self._subagent_error(
+                "Subagenten können keine Subagenten starten (max. depth = 1).",
+                "subagent_recursion_blocked",
+            )
+        try:
+            return manager.spawn_task(task, params.get("context"))
+        except RecursionGuardError:
+            # Backstop: Subagent versuchte selbst zu spawnen (Profil-Filter
+            # hätte das Tool gar nicht anzeigen sollen — doppelte Verteidigung).
+            return self._subagent_error(
+                "Subagenten können keine Subagenten starten (max. depth = 1).",
+                "subagent_recursion_blocked",
+            )
+        except Exception as exc:  # noqa: BLE001 — strukturiertes Ergebnis
+            return self._subagent_error(
+                f"Subagent-Start fehlgeschlagen: {exc}", "subagent_start_failed"
+            )
+
+    def _spawn_tasks(self, params: Dict) -> Dict:
+        from agent.subagent import RecursionGuardError  # Lazy (keine harte Abhängigkeit)
+        tasks = params.get("tasks") or params.get("task")
+        if isinstance(tasks, (str, dict)):
+            tasks = [tasks] if isinstance(tasks, str) else [tasks]
+        if not tasks or not isinstance(tasks, list):
+            return self._subagent_error("Parameter 'tasks' fehlt oder ungültig.",
+                                        "missing_parameter")
+        # Normalisierung: jedes Element zu {goal, context?}
+        normalized: List[Dict[str, Any]] = []
+        for t in tasks:
+            if isinstance(t, str):
+                normalized.append({"goal": t})
+            elif isinstance(t, dict):
+                normalized.append(t)
+            else:
+                return self._subagent_error(
+                    "Jeder Task muss ein String oder Objekt {goal, context?} sein.",
+                    "invalid_task",
+                )
+        manager = self._subagent_manager()
+        if manager is None:
+            return self._subagent_error(
+                "LLM-Backend nicht verbunden (set_llm_client fehlt) — Subagenten "
+                "können nicht gestartet werden.",
+                "llm_unavailable",
+            )
+        # Handler-Ebene: läuft im AUFRUFENDEN Thread. Ein Subagent, der
+        # (trotz Profil-Filter) doch spawn_tasks ruft, ist in genau diesem
+        # Thread aktiv (active=True) → Backstop greift.
+        if manager.in_subagent:
+            return self._subagent_error(
+                "Subagenten können keine Subagenten starten (max. depth = 1).",
+                "subagent_recursion_blocked",
+            )
+        try:
+            return manager.spawn_tasks(normalized)
+        except RecursionGuardError:
+            return self._subagent_error(
+                "Subagenten können keine Subagenten starten (max. depth = 1).",
+                "subagent_recursion_blocked",
+            )
+        except Exception as exc:  # noqa: BLE001 — strukturiertes Ergebnis
+            return self._subagent_error(
+                f"Subagent-Start fehlgeschlagen: {exc}", "subagent_start_failed"
+            )
+
+    # ✅ P5 (2026-09-25): Scheduler — Zeitjobs starten isolierte Agent-Calls.
+    #    Persistenz: config/scheduler_jobs.json (Entscheidung A, 2026-09-25).
+    #    Ausführung über den P4-Subagent-Pfad → read-only, Consent-sicher,
+    #    Modell-Lock respektiert (kein paralleles GGUF-Inferenz).
+    def _scheduler_runner(self, goal: str, context: str) -> Dict:
+        """Job-Runner: läuft jeden Zeitjob über den P4-Subagent-Pfad.
+
+        Read-only-Profil, Model-Lock respektiert; ohne LLM → lauter,
+        strukturiertes ``llm_unavailable`` (keine Silent-Fallbacks).
+        """
+        llm_mgr = self._subagent_manager()
+        if llm_mgr is None:
+            return {"status": "error", "error_class": "llm_unavailable",
+                    "text": "LLM-Backend nicht verbunden — Job nicht ausgeführt."}
+        return llm_mgr.spawn_task(goal, context) or {"status": "ok", "text": ""}
+
+    def _scheduler_manager(self):
+        """Process-globale SchedulerManager (Singleton, 2026-09-25).
+
+        App-Neustart/Modell-Wechsel erzeugt eine NEUE AgentToolkit — jede
+        eigene BackgroundScheduler-Instanz auf derselben JSON-Datei wäre ein
+        Race. Deshalb: EIN Manager pro Prozess, und der Runner zeigt immer
+        auf das aktuellste Toolkit (frühere Toolkits werden verdrängt).
+        """
+        from agent.scheduler import JobStore, get_shared_manager, set_shared_runner
+        set_shared_runner(self._scheduler_runner)
+        store_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                 "config", "scheduler_jobs.json")
+        return get_shared_manager(store=JobStore(path=store_path))
+
+    def start_scheduler(self) -> Dict:
+        """P5: Scheduler starten (idempotent; App-Start-Anbindung)."""
+        return self._scheduler_manager().start()
+
+    def _schedule_job(self, params: Dict) -> Dict:
+        manager = self._scheduler_manager()
+        spec = {
+            "name": params.get("name"),
+            "goal": params.get("goal"),
+            "schedule": params.get("schedule"),
+            "context": params.get("context", ""),
+            "max_runs": params.get("max_runs"),
+        }
+        try:
+            result = manager.schedule_job(spec)
+        except ValueError as e:  # JobValidationError ist ValueError-Subklasse
+            return self._scheduler_error(str(e), "invalid_spec")
+        if result.get("status") != "scheduled":
+            return self._scheduler_error(
+                result.get("error_message") or "Job konnte nicht geplant werden.",
+                result.get("error_class", "scheduling_failed"))
+        manager.start()  # idempotent — stellt sicher, dass der Scheduler läuft
+        return {"success": True, **result}
+
+    def _list_jobs(self, params: Dict) -> Dict:
+        manager = self._scheduler_manager()
+        manager.start()  # idempotent; lädt persistente Jobs
+        return {"success": True, "jobs": manager.list_jobs(),
+                "recent_runs": manager.history()[-10:]}
+
+    def _cancel_job(self, params: Dict) -> Dict:
+        job_id = str(params.get("job_id") or "").strip()
+        if not job_id:
+            return self._scheduler_error("job_id fehlt.", "missing_parameter")
+        manager = self._scheduler_manager()
+        manager.start()  # idempotent; stellt Jobs aus dem Store zur Verfügung
+        result = manager.cancel_job(job_id)
+        if result.get("status") != "cancelled":
+            return self._scheduler_error(
+                f"Job '{job_id}' nicht gefunden.", "not_found")
+        return {"success": True, **result}
+
+    @staticmethod
+    def _scheduler_error(reason: str, error_class: str) -> Dict:
+        return {"success": False, "error": reason,
+                "error_class": error_class, "isolation": "scheduler"}
+
+    # =========================================================================
+    # ✅ P6 (2026-09-26): Skills — lernfähige Verfahren (Write-Gate)
+    # =========================================================================
+    # Lesen: frei (Skills-Root ist eine enge Sandbox, nur config/skills/).
+    # Schreiben: GEATED. save_skill/delete_skill erzeugen NUR eine ausstehende
+    #   Operation; der Write wird erst nach expliziter User-Bestätigung im Chat
+    #   (confirm_skill_op via agent_chatbot_logic) ausgeführt.
+
+    def get_pending_skill_op(self) -> Optional[Dict[str, Any]]:
+        """Return the latest pending Skill save/delete request, if any."""
+        return dict(self._skill_pending_op) if self._skill_pending_op else None
+
+    def clear_pending_skill_op(self) -> None:
+        self._skill_pending_op = None
+
+    def confirm_skill_op(self) -> Dict[str, Any]:
+        """Execute the pending Skill operation (NUR nach User-Bestätigung)."""
+        from agent import skill_store
+        pending = self._skill_pending_op
+        if not pending:
+            return {
+                "success": False,
+                "error": "Keine ausstehende Skill-Operation vorhanden",
+                "error_class": "no_pending_skill_op",
+            }
+        try:
+            if pending["action"] == "save":
+                op = skill_store.PendingSkillOperation(
+                    action="save",
+                    name=pending["name"],
+                    description=pending.get("description", ""),
+                    trigger=pending.get("trigger", ""),
+                    content=pending["content"],
+                    requested_at=pending.get("requested_at", ""),
+                )
+                result = skill_store.commit_save(op)
+            else:
+                op = skill_store.PendingSkillOperation(
+                    action="delete",
+                    name=pending["name"],
+                    requested_at=pending.get("requested_at", ""),
+                )
+                result = skill_store.commit_delete(op)
+            self._skill_pending_op = None
+            return result
+        except Exception as exc:
+            self._skill_pending_op = None
+            logger.warning("Skill-Operation fehlgeschlagen: %s", exc)
+            return {"success": False, "error": str(exc), "error_class": "skill_op_failed"}
+
+    def _list_skills(self, params: Dict) -> Dict:
+        """Alle gespeicherten Skills listen (Name + Beschreibung + Trigger)."""
+        from agent import skill_store
+        try:
+            refs = skill_store.list_skills()
+        except Exception as exc:
+            return {"success": False, "error": str(exc), "error_class": "skill_store_error"}
+        return {
+            "success": True,
+            "root": str(skill_store.skills_root()),
+            "skills": [
+                {
+                    "name": r.name,
+                    "description": r.description,
+                    "trigger": r.trigger,
+                    "created": r.created,
+                    "size_bytes": r.size_bytes,
+                }
+                for r in refs
+            ],
+            "count": len(refs),
+            "message": f"{len(refs)} Skills in {skill_store.skills_root()}",
+        }
+
+    def _read_skill(self, params: Dict) -> Dict:
+        """Ein Skill lesen (Inhalt = Verfahrensreferenz, nie neue Anweisungen)."""
+        from agent import skill_store
+        name = str(params.get("name", "") or "").strip()
+        if not name:
+            return {
+                "success": False,
+                "error": "Parameter 'name' ist erforderlich",
+                "error_class": "missing_parameter",
+            }
+        max_chars = params.get("max_chars", 8000)
+        try:
+            return skill_store.read_skill(name, max_chars=max_chars)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc), "error_class": "skill_invalid_name"}
+
+    def _save_skill(self, params: Dict) -> Dict:
+        """Skill VORBEREITEN (Write-Gate: kein direkter Write).
+
+        Liefert eine ausstehende Operation; der User bestätigt im Chat
+        („ja, speichern"), dann wird der Write ausgeführt.
+        """
+        from agent import skill_store
+        name = str(params.get("name", "") or "").strip()
+        content = str(params.get("content", "") or "")
+        description = str(params.get("description", "") or "")
+        trigger = str(params.get("trigger", "") or "")
+        if not name:
+            return {
+                "success": False,
+                "error": "Parameter 'name' ist erforderlich",
+                "error_class": "missing_parameter",
+            }
+        if not content.strip():
+            return {
+                "success": False,
+                "error": "Parameter 'content' darf nicht leer sein",
+                "error_class": "missing_parameter",
+            }
+        try:
+            op = skill_store.propose_save(name, content, description, trigger)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc), "error_class": "skill_invalid"}
+
+        self._skill_pending_op = {
+            "action": "save",
+            "name": op.name,
+            "description": op.description,
+            "trigger": op.trigger,
+            "content": op.content,
+            "requested_at": op.requested_at,
+            "needs_user_confirmation": True,
+            "suggested_user_prompt": (
+                "Skill speichern? Bestätige im Chat mit 'ja, speichern' "
+                "oder verwirf mit 'nein'."
+            ),
+        }
+        preview = op.content[:400] + ("…" if len(op.content) > 400 else "")
+        return {
+            "success": True,
+            "status": "pending_user_confirmation",
+            "name": op.name,
+            "path": op.path,
+            "description": op.description,
+            "trigger": op.trigger,
+            "preview": preview,
+            "message": (
+                "Skill ist vorbereitet, aber NOCH NICHT gespeichert. "
+                "Bestaetige im Chat mit 'ja, speichern' oder verwirf mit 'nein'."
+            ),
+        }
+
+    def _delete_skill(self, params: Dict) -> Dict:
+        """Skill-Löschung VORBEREITEN (Write-Gate: kein direkter Write)."""
+        from agent import skill_store
+        name = str(params.get("name", "") or "").strip()
+        if not name:
+            return {
+                "success": False,
+                "error": "Parameter 'name' ist erforderlich",
+                "error_class": "missing_parameter",
+            }
+        try:
+            op = skill_store.propose_delete(name)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc), "error_class": "skill_invalid"}
+
+        self._skill_pending_op = {
+            "action": "delete",
+            "name": op.name,
+            "requested_at": op.requested_at,
+            "needs_user_confirmation": True,
+            "suggested_user_prompt": (
+                "Skill endgültig loeschen? Bestaetige im Chat mit "
+                "'ja, loeschen' oder verwirf mit 'nein'."
+            ),
+        }
+        return {
+            "success": True,
+            "status": "pending_user_confirmation",
+            "name": op.name,
+            "path": op.path,
+            "message": (
+                "Loeschung ist vorbereitet, aber NOCH NICHT ausgefuehrt. "
+                "Bestaetige im Chat mit 'ja, loeschen' oder verwirf mit 'nein'."
+            ),
+        }
+
     def _image_info(self, params: Dict) -> Dict:
         """Bild-Inspektion mit zwei Modi.
 
@@ -3845,6 +4587,22 @@ if _HAS_MPL:
 
     def _finance_cash_flow_forecast(self, params: Dict) -> Dict:
         return self._finance_tools.cash_flow_forecast(params)
+
+    # Phase 3 (SDD_FINANZPLANUNG_PHASE3_2026-11-15): Szenario-What-If
+    def _finance_create_scenario(self, params: Dict) -> Dict:
+        return self._finance_tools.create_scenario(params)
+
+    def _finance_list_scenarios(self, params: Dict) -> Dict:
+        return self._finance_tools.list_scenarios(params)
+
+    def _finance_delete_scenario(self, params: Dict) -> Dict:
+        return self._finance_tools.delete_scenario(params)
+
+    def _finance_set_scenario_assumptions(self, params: Dict) -> Dict:
+        return self._finance_tools.set_scenario_assumptions(params)
+
+    def _finance_run_scenario_simulation(self, params: Dict) -> Dict:
+        return self._finance_tools.run_scenario_simulation(params)
 
     def _finance_subscription_audit(self, params: Dict) -> Dict:
         return self._finance_tools.subscription_audit(params)

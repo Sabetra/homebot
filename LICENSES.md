@@ -10,12 +10,13 @@
 > Weak-Copyleft oder Strong-Copyleft). Dev-only-Abhaengigkeiten sind
 > Build-/Test-Tools und werden nie mit dem Projekt verteilt.
 
-## 1. Runtime-Abhaengigkeiten — direkt (54)
+## 1. Runtime-Abhaengigkeiten — direkt (56)
 
 | Paket | Version | Lizenz | AGPL-3.0-Klasse |
 |-------|---------|--------|-----------------|
 | aiohttp | 3.14.3 | Apache-2.0 AND MIT (Metadaten-Feld) | permissiv ✓ |
 | aiosqlite | 0.22.1 | MIT License (OSI-Klassifizierer) | permissiv ✓ |
+| APScheduler | 3.11.3 | MIT License (OSI-Klassifizierer) | permissiv ✓ |
 | beautifulsoup4 | 4.15.0 | MIT License (OSI-Klassifizierer) | permissiv ✓ |
 | click | 8.4.2 | BSD-3-Clause (PEP 639) | permissiv ✓ |
 | cryptography | 50.0.0 | Apache-2.0 OR BSD-3-Clause (PEP 639) | permissiv ✓ |
@@ -40,6 +41,7 @@
 | pdfminer.six | 20260107 | MIT (PEP 639) | permissiv ✓ |
 | pdfplumber | 0.11.10 | MIT License (OSI-Klassifizierer) | permissiv ✓ |
 | pillow | 12.3.0 | MIT-CMU (PEP 639) | permissiv ✓ |
+| playwright | 1.63.0 | Apache-2.0 (PEP 639) | permissiv ✓ |
 | plotly | 6.9.0 | MIT (PEP 639) | permissiv ✓ |
 | prometheus_client | 0.26.0 | Apache-2.0 AND BSD-2-Clause (PEP 639) | permissiv ✓ |
 | psutil | 7.2.2 | BSD-3-Clause (Metadaten-Feld) | permissiv ✓ |
@@ -68,7 +70,7 @@
 | urllib3 | 2.7.0 | MIT (PEP 639) | permissiv ✓ |
 | watchdog | 6.0.0 | Apache Software License (OSI-Klassifizierer) | permissiv ✓ |
 | yt-dlp | 2026.8.19 | Unlicense (PEP 639) | permissiv ✓ |
-## 2. Runtime-Abhaengigkeiten — transitiv (163)
+## 2. Runtime-Abhaengigkeiten — transitiv (169)
 
 | Paket | Version | Lizenz | AGPL-3.0-Klasse |
 |-------|---------|--------|-----------------|
@@ -113,8 +115,10 @@
 | fonttools | 4.63.0 | MIT (Metadaten-Feld) | permissiv ✓ |
 | frozenlist | 1.8.0 | Apache-2.0 (Metadaten-Feld) | permissiv ✓ |
 | fsspec | 2026.7.0 | BSD-3-Clause (PEP 639) | permissiv ✓ |
+| git-filter-repo | 2.47.0 | MIT License (OSI-Klassifizierer) | permissiv ✓ |
 | gitdb | 4.0.12 | BSD License (OSI-Klassifizierer) | permissiv ✓ |
 | GitPython | 3.1.61 | BSD-3-Clause (Metadaten-Feld) | permissiv ✓ |
+| greenlet | 3.5.6 | MIT AND PSF-2.0 (PEP 639) | permissiv ✓ |
 | h11 | 0.16.0 | MIT License (OSI-Klassifizierer) | permissiv ✓ |
 | h2 | 4.4.1 | MIT (PEP 639) | permissiv ✓ |
 | hf-xet | 1.5.2 | Apache-2.0 (PEP 639) | permissiv ✓ |
@@ -153,6 +157,7 @@
 | MarkupSafe | 3.0.3 | BSD-3-Clause (PEP 639) | permissiv ✓ |
 | mcp | 1.27.1 | MIT License (OSI-Klassifizierer) | permissiv ✓ |
 | mdurl | 0.1.2 | MIT License (OSI-Klassifizierer) | permissiv ✓ |
+| ml_dtypes | 0.6.0 | Apache-2.0 (PEP 639) | permissiv ✓ |
 | mpire | 2.10.2 | MIT License (OSI-Klassifizierer) | permissiv ✓ |
 | mpmath | 1.3.0 | BSD License (OSI-Klassifizierer) | permissiv ✓ |
 | multidict | 6.7.1 | Apache License 2.0 (Metadaten-Feld) | permissiv ✓ |
@@ -161,6 +166,8 @@
 | ninja | 1.13.0 | Apache Software License (OSI-Klassifizierer) | permissiv ✓ |
 | nodeenv | 1.10.0 | BSD License (OSI-Klassifizierer) | permissiv ✓ |
 | omegaconf | 2.3.1 | BSD License (OSI-Klassifizierer) | permissiv ✓ |
+| onnx | 1.23.1 | Apache-2.0 (PEP 639) | permissiv ✓ |
+| onnxconverter-common | 1.16.0 | MIT License (OSI-Klassifizierer) | permissiv ✓ |
 | onnxruntime-gpu | 1.26.0 | MIT License (OSI-Klassifizierer) | permissiv ✓ |
 | openpyxl | 3.1.5 | MIT License (OSI-Klassifizierer) | permissiv ✓ |
 | opentelemetry-semantic-conventions | 0.65b0 | Apache-2.0 (PEP 639) | permissiv ✓ |
@@ -177,6 +184,7 @@
 | pydantic_core | 2.46.4 | MIT (PEP 639) | permissiv ✓ |
 | pydantic-settings | 2.14.2 | MIT (PEP 639) | permissiv ✓ |
 | pydeck | 0.9.3 | Apache License 2.0 (Metadaten-Feld) | permissiv ✓ |
+| pyee | 13.0.1 | MIT License (OSI-Klassifizierer) | permissiv ✓ |
 | Pygments | 2.20.0 | BSD-2-Clause (PEP 639) | permissiv ✓ |
 | PyJWT | 2.13.0 | MIT (PEP 639) | permissiv ✓ |
 | pylatexenc | 2.11 | MIT License (OSI-Klassifizierer) | permissiv ✓ |

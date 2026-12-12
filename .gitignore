@@ -216,3 +216,15 @@ database/finance_repair_report.json
 
 # Claude-Code lokal (Command-Historie — nie commiten)
 .claude/
+
+# Sensitive Finance-/Scratch-Artefakte (NIEMALS pushen)
+missing_authoritative.json
+final_insert_list.json
+gap_analysis_v2*.json
+feedback_data/
+*.db.bak_*
+# 2026-10-08: Bindestrich-Variante der Backup-Namen (bak-YYYYMMDD-HHMMSS) war NICHT
+# gecatcht und wurde per autosave committet — beides decken wir jetzt ab.
+*.db.bak-*
+database/*.db
+database/*.db.bak*

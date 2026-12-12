@@ -62,7 +62,9 @@ FINANCE_WRITE_TOOLS: List[str] = [
     "finance_change_occurrence_amount",
     "finance_confirm_candidate",
     "finance_create_manual_series",
+    "finance_create_scenario",
     "finance_delete_goal",
+    "finance_delete_scenario",
     "finance_detect_series_candidates",
     "finance_end_series",
     "finance_link_transfer",
@@ -74,6 +76,7 @@ FINANCE_WRITE_TOOLS: List[str] = [
     "finance_resume_series",
     "finance_restore_forecast",
     "finance_set_budget",
+    "finance_set_scenario_assumptions",
     "finance_set_goal_status",
     "finance_skip_occurrence",
     "finance_suggest_categories",
@@ -100,12 +103,14 @@ FINANCE_ANALYTICS: List[str] = [
     "finance_list_goals",
     "finance_list_forecast_suppressions",
     "finance_list_rules",
+    "finance_list_scenarios",
     "finance_list_series",
     "finance_list_series_candidates",
     "finance_list_statements_with_incomplete_balances",
     "finance_list_transfer_candidates",
     "finance_list_transfer_links",
     "finance_recurring_expense_analysis",
+    "finance_run_scenario_simulation",
     "finance_project_goal",
     "finance_savings_potential_analysis",
     "finance_series_calendar",
@@ -163,6 +168,38 @@ TOOL_PROFILES: Dict[str, ToolProfile] = {
             "code_executor",
             "calculator",
             "canvas",
+            # ✅ P1 (2026-09-25): Vault Memory (Obsidian) — Lesen frei,
+            #    vault_write erzeugt nur eine ausstehende Anfrage (Write-Gate).
+            "vault_list",
+            "vault_read",
+            "vault_write",
+            # ✅ P8 (2026-10-23): Session Store — frühere Chats durchsuchen/lesen (read-only)
+            "session_search",
+            "session_read",
+            # ✅ P3 (2026-09-25): Browser-Engine (Playwright + Chromium, MS-frei)
+            #    Domain-Allowlist vor dem Laden; Default nur Loopback.
+            "browser_navigate",
+            "browser_extract",
+            "browser_fill",
+            "browser_click",
+            "browser_close_session",
+            # ✅ P4 (2026-09-25): Subagenten (isolierte ReAct-Instanzen, parallel)
+            #    Subagent-Profil "subagent" enthält KEIN spawn_task → keine Rekursion.
+            "spawn_task",
+            "spawn_tasks",
+            # ✅ P5 (2026-09-25): Scheduler — Zeitjobs laufen als isolierte
+            #    Subagenten (read-only). Jobs persistent in
+            #    config/scheduler_jobs.json; Start/Stop in der App.
+            "schedule_job",
+            "list_jobs",
+            "cancel_job",
+            # ✅ P6 (2026-09-26): Skills — lernfähige Verfahren (Write-Gate).
+            #    save_skill/delete_skill erzeugen nur ausstehende Anfragen;
+            #    der Write erfolgt erst nach User-Bestätigung im Chat.
+            "list_skills",
+            "read_skill",
+            "save_skill",
+            "delete_skill",
         ],
         fs_root=_DEFAULT_ROOT,
         fs_read=True,
@@ -180,6 +217,9 @@ TOOL_PROFILES: Dict[str, ToolProfile] = {
             "rag_search",
             "file_reader",
             "calculator",
+            # ✅ P1: Vault-Recherche (read-only, passt zum Read-only-Prinzip des Tabs)
+            "vault_list",
+            "vault_read",
         ] + FINANCE_READ_TOOLS,
         fs_root=_DEFAULT_ROOT,
         fs_read=True,
@@ -208,6 +248,42 @@ TOOL_PROFILES: Dict[str, ToolProfile] = {
         fs_write=False,
         max_file_size_mb=1.0,
         description="Settings: Nur Konfig-Dateien lesen",
+    ),
+
+    # ✅ P4 (2026-09-25): Subagent-Profil — isolierte ReAct-Instanzen.
+    #   * OHNE `spawn_task`  → Rekursions-GUARD (Subagent kann keinen Subagent spawnen).
+    #   * OHNE `vault_write` → Write-Gate würde ohne UI-Consent hängen bleiben.
+    #   * OHNE `code_executor`/`canvas`/`file_writer` → headless = read-only Forschung.
+    #   * Browser: nur navigate/extract/close (read-only), fill/click bleiben beim Eltern-Agenten.
+    "subagent": ToolProfile(
+        allowed_tools=[
+            "web_search",
+            "rag_search",
+            "file_reader",
+            "list_directory",
+            "search_files",
+            "pdf_extract",
+            "calculator",
+            # P1: Vault-Recherche (read-only — vault_write bewusst ausgeschlossen)
+            "vault_list",
+            "vault_read",
+            # P8: frühere Chats (read-only)
+            "session_search",
+            "session_read",
+            # P3: Browser read-only (navigate/extract/close; fill/click beim Eltern-Agenten)
+            "browser_navigate",
+            "browser_extract",
+            "browser_close_session",
+            # P6: Skills read-only (save/delete gehören zum Eltern-Agenten + Write-Gate)
+            "list_skills",
+            "read_skill",
+        ],
+        fs_root=_DEFAULT_ROOT,
+        fs_read=True,
+        fs_write=False,  # Headless-Subagent: read-only
+        max_file_size_mb=2.0,
+        max_search_depth=5,
+        description="P4 Subagent: read-only Forschung, kein spawn_task, kein vault_write",
     ),
 }
 

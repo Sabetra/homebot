@@ -277,7 +277,8 @@ getrennte Dateien mit getrennten Vertraegen; nur der Ablageort ist einheitlich.
 | RAG-Store | `rag_store.db` | `get_rag_store_path()` |
 | Psycho (verschluesselt, Key daneben) | `psychological_support.db` | `get_wellbeing_path()` |
 | Chat-History | `chat_history.db` | `get_chat_history_path()` |
-| Finance | `database/finance.db` | `get_finance_path()` |
+| Finance (LIVE) | `database/finance.db` im Repo, via `FinanceDB._DEFAULT_DB_PATH` — **Nicht** über den Resolver auflösen (Ausnahme, s. unten) | — (Env-Override: `FINANCE_DB_PATH`) |
+| Finance (ALT-KOPIE, verwaist bis 2026-04-30) | `homebot_dbs\database\finance.db` | `get_finance_path()` — **NUR für Migration/Ticket, nie für Live-Reads** |
 | Web-Policy | `web_policy.db` | `get_web_policy_path()` |
 | StrixKAT-Feedback | `agent/rag_store.db` | `get_agent_rag_path()` |
 | Psycho-KG-Cache | `psychological_support_kg_cache/` | folgt automatisch dem Psycho-DB-Pfad |
@@ -290,6 +291,15 @@ umgingen `agent/tools.py` (Workspace-Root-Normalisierung von 2025-10-11),
 (CWD-relative Literale) den Resolver. Folge: dieselbe DB existierte in zwei
 Wurzelverzeichnissen mit divergierendem Inhalt. Die verwaisten Altstaende
 liegen archiviert unter `~\homebot_backups\db\`.
+
+**FINANZ-AUSNAHME (dokumentiert 2026-10-12, Audit-Falle):** Die LIVE-Finance-
+DB liegt im Repo unter `database/finance.db` und wird von `FinanceDB`
+(`finance/db_schema.py`) gelesen — NIE ueber `get_finance_path()`. Dieser
+Helfer zeigt auf die verwaiste Alt-Kopie unter `homebot_dbs` (Stand bis
+2026-04-30); `scripts/db_backup.py` sichert genau die (=> die LIVE-DB hat kein
+automatisches `db_backup.py`-Backup). Details, Regeln und Ticket:
+`docs/03_FINANCE_MODULE.md` §24 und `AGENTS.md` §Konventionen/Bekannte
+Probleme (2026-10-12).
 
 ---
 

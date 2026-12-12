@@ -329,6 +329,43 @@ Review-Semantik:
 - Verwandschafts-Suiten `tests/test_finance_consistency.py`, `tests/test_finance_db_consistency.py`,
   `tests/test_finance_consistency_db.py`: insgesamt 85 Tests bestanden.
 
+### 17.6 Sichere Daten-Reparatur-Workflow (Methodik, 2026-10-08)
+
+Anleitung für das manuelle Schliessen offener Konsistenz-Fälle in `finance.db`
+(Reparatur der 14 Failing-Statements; Beleg mit Beispielen: Obsidian-Notiz
+`2026-10-08-bot6-finanzkonsistenz-beleg.md`, lokal — keine Finanzdaten in dieser Doku).
+
+**1. Diagnose (Evidenzordnung, wichtigste Lektion):**
+- Residuum = `closing − (opening + credits − debits)` (checking) bzw. mit umgekehrtem
+  Vorzeichen (credit_card). Ein sauberes Residuum zeigt die Summe der fehlenden Zeilen —
+  **INSERT** wenn `credits − debits` zu klein, **DELETE** nur wenn eine Zeile doppelt gebucht
+  ist (Beweis: identische Transaktion in PDF einmal, in DB zweimal, z. B. FX-Paar EUR/CHF).
+- Primärbeleg = **bankseitiger Endsaldo** (Saldo-Kette): die fehlenden Zeilen müssen das
+  Residuum exakt erklären. PDF-Zeilen-Zählung ist nur Korroboration — bei FX-Blöcken und
+  Saldo-Spalten unzuverlässig, als alleiniger Beweis ungenügend.
+- Niemals Zeilen "auswählen", um die Differenz aufzufüllen: fehlende Zeilen sind nicht
+  zu erfinden; PDF-Doppelzählung, DB-Doppelpopulation, FX-/Rundungsdrift und echte
+  Datenlücken sind getrennt zu klassifizieren.
+
+**2. Ausführung (Reihenfolge ist Sicherheitsvertrag, nicht Stil):**
+- Backup der `finance.db` nach `~\homebot_backups\` **vor** jeder Mutation (Rollbar).
+- Dedup-Kollisionscheck: `dedup_hash` (`_tx_dedup_hash` in `db_schema.py`) ist UNIQUE —
+  identische Konto/Datum/Betrag/Gegenpartei/Verwendung kollidieren. Bei Wiederholungen
+  (z. B. 3× gleicher Betrag) Purpose-Occurrence-Marker verwenden, Hashes gegen die ganze
+  Tabelle prüfen. `raw_text` ist nullable (NULL ist schema-günstig).
+- Alles in **einer** Transaktion (`BEGIN IMMEDIATE` + rowcount-Prüfung je Insert + COMMIT);
+  bei Delete: vorheriger Safety-Assert, dass die zu schützende Korrespondenzzeile existiert.
+- Keine ungeprüften bulk-Inserts; `booking_date` nur mit Beleg, nie geraten.
+
+**3. Abschluss (Definition of done):**
+- Consistency-Rerun ueber alle Statements: alle PASS (Toleranz `ROUNDING_TOLERANCE_CENTS = 5`).
+- `needs_review` der betroffenen Statements = 0 (wird bei Vollpass automatisch geleert —
+  bei manuellen Inserten ohne Import-Pfad explizit pruefen/setzen).
+- Voll-Suite: `tests/test_finance_consistency.py` + 3 Konsistenz-Suiten gruen.
+
+**Ergebnis 2026-10-08/10:** 14 Failing-Statements (stmt 9/42/46 + 10 CC/Konto) -> 56/56 PASS;
+43 Inserts + 1 Delete (Doppelbuchung, FX-Duplikat); 2 Backups; keine Engine-/Code-Änderung.
+
 ---
 
 ## 18. SOTA Phase 1 – Monarch-Core Prognosen (2026-09-12)
@@ -661,6 +698,107 @@ Betrag pro Periode (intern Cents).
 - Regression: Stage-2 + Stage-3 + Series-Tools + Series-DAO **151/151 PASS**.
 - `py_compile` (`finance/tools.py`, Testdatei) OK; Locale-JSONs gültig;
   alle i18n-Keys in DE/EN/BG vorhanden.
+
+### 23.6 Bekannter Bug: `StreamlitDuplicateElementKey` (Stand 2026-10-02)
+
+**Symptom:** `render_finance_tab()` bricht mit
+`StreamlitDuplicateElementKey: key='finance_forecast_suppress_…'`
+→ „ERROR:__main__: Finance tab failed", der Tab rendert nicht.
+
+**Root Cause (verifiziert):** `_render_forecast_bills()` (tab.py ~L. 1381)
+baut die Button-Key aus `(iban, cp)` **ohne Währung**, während
+`_recurring_groups()` (tools.py L. 4395) Audit-Gruppen pro
+**(currency, counterparty)** bildet. Gegenparteien mit ≥2 Buchungen in
+zwei Währungen (Beleg in `finance.db`: 3 Treffer, z. B. ARCOS 14×/2×,
+VODAFONE 2×/2× EUR+CHF) erzeugen zwei Gruppen mit identischer Key.
+
+**Fix (umgesetzt 2026-10-02, verifiziert):** Button-Loop vor dem
+Rendern nach normalisierter `(iban, counterparty)` deduplizieren
+(`seen_*_keys`-Set, `finance/tab.py`); Währungszeilen bleiben in der
+Tabelle sichtbar, pro Gegenpartei gibt es einen Suppression-Button —
+konsistent mit der Tool-Semantik (`suppress_forecast` ist pro
+Gegenpartei, Währung optional). Dieselbe Dedup wurde auf alle drei
+Bereiche angewandt (Bills-Loop, Audit-Loop, Restore-Loop), da alle drei
+gleiche Key-Muster nutzen.
+**Verifiziert:** `py_compile` OK; 155/155 Tests (finance-Tab-Regression +
+Forecast-UX-Stage 2–4) PASS; Key-Kollisions-Check auf echter
+`finance.db`: 336 multi-currency-Zeilen → OLD-Logik 3 Duplikate
+(=Crash), NEW-Logik 0 Duplikate.
+Nicht gewählt: Key um Währung erweitern (doppelt redundante Buttons),
+Exception-Catch (verstößt gegen Root-Cause-Fix-Konvention).
+**Alternativ (eigene Freigabe + ADR):** `forecast_suppressions`
+currency-aware erweitern.
+
+## 24. DB-Pfad-Zwei-Wurzeln & Datenstands-Audit (2026-10-12)
+
+### 24.1 Befund (Dashboard-Audit, beidseitig verifiziert)
+
+Zwei verschiedene `finance.db`-Dateien existieren, mit divergierendem Inhalt:
+
+| Datei | Pfad | Stand `max(booking_date)` | Status |
+|-------|------|---------------------------|--------|
+| **LIVE** — wird von `FinanceTools`/`FinanceDB` gelesen | `C:\Users\bot6\database\finance.db` (`finance/db_schema.py::_DEFAULT_DB_PATH`) | 2026-08-31 (4.235 Tx, 56 Statements, 0 needs_review) | aktiv, Backups: `database/finance_*.db.bak` + Offsite |
+| **ALT-KOPIE** — Ziel von `utils.db_path_resolver.get_finance_path()` | `~\.local\share\homebot_dbs\database\finance.db` | **2026-04-30** | verwaist seit dem 2026-08-10-DB-Wurzel-Split (s. `docs/README.md`) |
+
+**Konsequenz (die Audit-Falle):** Jeder Code-Pfad oder Agent, der der
+AGENTS.md-Konvention „Pfade über `db_path_resolver`" folgt, liest **stille
+4 Monate alte Daten** — ohne Fehlermeldung. `scripts/db_backup.py` (7-Tage-
+Rotation) sicherte dieselbe ALT-KOPIE; die LIVE-DB hatte dadurch **kein**
+automatisches `db_backup.py`-Backup. **BEHOBEN 2026-10-27:** `db_backup.py`
+nutzt jetzt `_finance_live_path()` (LIVE-Pfad, s. §24.2 Regel 4).
+
+### 24.2 Regeln (verbindlich ab 2026-10-12)
+
+1. **LIVE-Reads** (Tools, Dashboards, Audits) ausschließlich über
+   `FinanceTools` / `FinanceDB` — nie über `get_finance_path()`.
+2. **Vor JEDEM Finance-Read** Datei + Stand verifizieren:
+   `FinanceTools()._db.db_path` muss `C:\Users\bot6\database\finance.db` sein
+   und `SELECT max(booking_date) FROM transactions` muss dem erwarteten
+   Datenstand entsprechen. Bei Abweichung: STOPP, keinen Output präsentieren.
+3. **Dashboards/Reports** müssen den Datenstand (letzte Buchung + letzte
+   Bankabrechnung) UND die gelesene DB-Datei ausweisen — nicht nur ein
+   „reference_date" der Prognose, das als „Datenstand" fehlinterpretiert
+   wird (Fehlinterpretation, die am 2026-10-12 tatsächlich auftrat).
+4. **Backups** (BEHOBEN 2026-10-27): `scripts/db_backup.py` sichert die
+   LIVE-DB über `_finance_live_path()` (Env `FINANCE_DB_PATH` >
+   `<repo>/database/finance.db`), identisch zur Auflösung in `FinanceDB`;
+   Regression-Schutz: `tests/test_db_backup_finance_live_source.py`.
+   (Bis 2026-10-27: NICHT deckungsfähig; manuelle `.bak` + Offsite waren
+   die wirksame Sicherung.)
+
+### 24.3 Offenes Ticket (Cline)
+
+`FinanceDB._DEFAULT_DB_PATH` auf `get_finance_path()` umstellen ODER
+Resolver-Alias + Umzug der LIVE-DB nach `homebot_dbs` (inkl. `.gitignore`,
+`.db_root`, `db_backup.py`, Offsite-Script; danach beide Dateien
+vergleichswürdig machen und die ältere archivieren). Verifikation:
+`get_finance_path()` == `FinanceDB`-Pfad, `max(booking_date)` identisch,
+`db_backup.py` sichert die LIVE-DB.
+
+**Status 2026-10-27:** db_backup-Teil behoben — `scripts/db_backup.py`
+sichert jetzt die LIVE-DB (`_finance_live_path()`), Regression-Schutz
+`tests/test_db_backup_finance_live_source.py` (4/4 grün). Stale
+Consistency-Flags der LIVE-DB wurden normalisiert (36 Zeilen: stmt 10/61
+`consistency_passed` 1→0, 34 alte „Saldo-Kette weicht ab"-Texte geleert;
+Backup `database/finance.db.bak-20261027-145043`). Die Wurzelauswahl
+(Resolver vs. Repo-intern) bleibt offen wie oben.
+
+### 24.4 Datenqualitäts-Befunde (LIVE-DB, 2026-10-12)
+
+- **Counterparty leer/fehlend: 49.5 % des Volumens** (465k von 940k CHF) —
+  `cost_structure_analysis`/Top-Kostentreiber zeigen diese als Position #1
+  mit leerem String. Regel: leere Counterparties als „unklassifiziert"
+  kennzeichnen, nicht als Kostentreiber rendern.
+- **Fragmentierung:** SBB 4+, PostFinance 3+, Steuerverwaltung 2+ String-
+  Varianten; 826 `counterparty_rules` existieren, decken nicht ab.
+- **`fixed_expense = 0.0`** in allen Währungen, während `recurring_monthly`
+  212 CHF meldet und reale Fixkosten (Miete/KK) in keiner Logik auftauchen.
+- **Prognose** (`schedule_first_hybrid`): Schedule-first + abklingender
+  Variable-Anteil **ohne Level-Anker** — Einnahmen 6.9k→1.1k CHF bei realen
+  13.7k–20.2k; `income_low` wird negativ (−745.79, Einnahmen sollten bei 0
+  floor'n). Methodik nachvollziehbar, Niveau-Vertrauen aber eingeschränkt.
+- **Sparpotenzial:** flache 10 %-Heuristik, `method`-Feld leer, mischt
+  Steuern und Investments (Aktien) unter.
 
 ---
 

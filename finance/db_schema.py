@@ -49,6 +49,7 @@ from finance.models import (
     VALID_TRANSACTION_NATURES,
 )
 from finance.series_engine import VALID_CADENCES
+from finance.scenarios import validate_assumption as _validate_scenario_assumption
 
 logger = logging.getLogger(__name__)
 
@@ -855,6 +856,23 @@ _SCHEMA_STATEMENTS: Tuple[str, ...] = (
     ");",
     "CREATE INDEX IF NOT EXISTS idx_forecast_suppressions_active "
     "ON forecast_suppressions(active, iban)",
+    # Phase 3 (SDD_FINANZPLANUNG_PHASE3_2026-11-15): Szenario-What-If-Engine — additive.
+    "CREATE TABLE IF NOT EXISTS scenarios ("
+    " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    " name TEXT NOT NULL UNIQUE COLLATE NOCASE,"
+    " description TEXT DEFAULT '',"
+    " created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+    " updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))"
+    ")",
+    "CREATE TABLE IF NOT EXISTS scenario_assumptions ("
+    " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    " scenario_id INTEGER NOT NULL REFERENCES scenarios(id) ON DELETE CASCADE,"
+    " kind TEXT NOT NULL CHECK(kind IN ('income_delta_pct',"
+    "'category_monthly_delta_cents','one_off','start_balance_override')),"
+    " params_json TEXT NOT NULL DEFAULT '{}',"
+    " created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))"
+    ")",
+    "CREATE INDEX IF NOT EXISTS idx_scenario_assumptions_sid ON scenario_assumptions(scenario_id)",
 )
 
 _FINANCE_SCHEMA_CATALOG_KEY = "schema_context_v1"
@@ -1060,6 +1078,19 @@ class FinanceDB:
         resolved = db_path or os.environ.get("FINANCE_DB_PATH") or str(_DEFAULT_DB_PATH)
         self.db_path = str(Path(resolved).resolve())
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        # 2026-10-12 AUDIT-FALLE-GUARD: die verwaiste ALT-KOPIE liegt unter
+        # `~\.local\share\homebot_dbs\database\finance.db` (Stand nur bis
+        # 2026-04-30). Wer sie hier oeffnet, liest still monatelang alte
+        # Daten. Details: docs/03_FINANCE_MODULE.md §24, AGENTS.md §Bekannte
+        # Probleme (2026-10-12).
+        if "homebot_dbs" in Path(self.db_path).parts:
+            logger.warning(
+                " FinanceDB: geoeffneter Pfad liegt unter 'homebot_dbs' — "
+                "dies ist die ALT-KOPIE (Stand bis 2026-04-30), NICHT die "
+                "LIVE-DB C:\\Users\\bot6\\database\\finance.db. "
+                "Live-Reads/Backups nicht ueber diesen Pfad (s. "
+                "docs/03_FINANCE_MODULE.md §24, 2026-10-12)."
+            )
         self._lock = threading.RLock()
         self._init_schema()
         logger.info(f" FinanceDB initialized at {self.db_path}")
@@ -1721,6 +1752,18 @@ class FinanceDB:
                 "SELECT id FROM accounts WHERE iban = ?", (iban_norm,)
             ).fetchone()
         return int(row["id"]) if row else None
+
+    def get_account_type(self, account_id: int) -> Optional[str]:
+        """Gibt den ``account_type`` des Kontos zurueck (oder None, falls kein Konto).
+
+        Read-only Lookup fuer die Konsistenz-Engine: Kreditkarten und
+        Girokoonten verwenden unterschiedliche Saldo-Ketten-Formeln.
+        """
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT account_type FROM accounts WHERE id = ?", (account_id,)
+            ).fetchone()
+        return row["account_type"] if row else None
 
     def get_prior_closing_balance(
         self,
@@ -3232,6 +3275,114 @@ class FinanceDB:
         with self._lock, self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
             return [self._row_to_transaction(r) for r in rows]
+
+    # -- scenarios (Phase 3, SDD_FINANZPLANUNG_PHASE3_2026-11-15) ----
+
+    def create_scenario(self, name: str, description: str = "") -> int:
+        """Erzeugt ein Szenario; Duplikat-Name => LookupError('duplicate_name')."""
+        clean = (name or "").strip()
+        if not clean:
+            raise ValueError("scenario name must be non-empty")
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM scenarios WHERE lower(name) = lower(?)", (clean,)
+            ).fetchone()
+            if row:
+                raise LookupError(f"duplicate_name: {clean!r}")
+            cur = conn.execute(
+                "INSERT INTO scenarios (name, description) VALUES (?, ?)",
+                (clean, (description or "").strip()),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_scenarios(self) -> List[Dict[str, Any]]:
+        """Alle Szenarien inkl. ihrer Annahmen (JSON-params als Dict)."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, name, description, created_at FROM scenarios"
+                " ORDER BY created_at DESC, lower(name)"
+            ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                arows = conn.execute(
+                    "SELECT kind, params_json FROM scenario_assumptions"
+                    " WHERE scenario_id = ? ORDER BY id",
+                    (r["id"],),
+                ).fetchall()
+                assumptions: List[Dict[str, Any]] = []
+                for a in arows:
+                    try:
+                        params = json.loads(a["params_json"] or "{}")
+                    except ValueError:
+                        params = {}
+                    if not isinstance(params, dict):
+                        params = {}
+                    assumptions.append({"kind": a["kind"], "params": params})
+                out.append(
+                    {
+                        "id": int(r["id"]),
+                        "name": r["name"],
+                        "description": r["description"] or "",
+                        "created_at": r["created_at"],
+                        "assumptions": assumptions,
+                    }
+                )
+            return out
+
+    def delete_scenario(self, scenario_id: int) -> bool:
+        """Loescht ein Szenario (Annahmen via ON DELETE CASCADE)."""
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM scenarios WHERE id = ?", (scenario_id,))
+            return cur.rowcount > 0
+
+    def set_scenario_assumptions(
+        self, scenario_id: int, assumptions: List[Dict[str, Any]]
+    ) -> int:
+        """Ersetzt atomar die Annahmen eines Szenarios (All-or-Nothing).
+
+        Ungueltige Eintraege werfen ValueError('invalid_assumption') BEVOR
+        etwas geschrieben wird; unbekanntes Szenario => LookupError.
+        """
+        if not isinstance(assumptions, list):
+            raise ValueError("invalid_assumption: assumptions must be a list")
+        for idx, entry in enumerate(assumptions):
+            kind = entry.get("kind") if isinstance(entry, dict) else None
+            params = entry.get("params", {}) if isinstance(entry, dict) else {}
+            error_class, fields = _validate_scenario_assumption(kind, params)
+            if error_class is not None or (isinstance(params, dict) and fields):
+                raise ValueError(
+                    f"invalid_assumption: assumptions[{idx}] ({kind}) — "
+                    + ", ".join(fields)
+                )
+        with self._lock, self._connect() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM scenarios WHERE id = ?", (scenario_id,)
+            ).fetchone()
+            if not exists:
+                raise LookupError(f"unknown_scenario: {scenario_id}")
+            conn.execute(
+                "DELETE FROM scenario_assumptions WHERE scenario_id = ?",
+                (scenario_id,),
+            )
+            for entry in assumptions:
+                params = entry.get("params", {}) or {}
+                if not isinstance(params, dict):
+                    raise ValueError(f"invalid_assumption: {entry['kind']} — params")
+                conn.execute(
+                    "INSERT INTO scenario_assumptions (scenario_id, kind, params_json)"
+                    " VALUES (?, ?, ?)",
+                    (
+                        scenario_id,
+                        str(entry["kind"]),
+                        json.dumps(params, ensure_ascii=False, sort_keys=True),
+                    ),
+                )
+            conn.execute(
+                "UPDATE scenarios SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+                " WHERE id = ?",
+                (scenario_id,),
+            )
+        return len(assumptions)
 
     # -- budgets -----------------------------------------------------
 

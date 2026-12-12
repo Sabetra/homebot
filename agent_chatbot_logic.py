@@ -1502,6 +1502,22 @@ class AgentChatbotLogic(ChatbotLogic):
         """Request cooperative cancellation for the active session run."""
         return _ACTIVE_CHAT_RUNS.cancel(session_id)
 
+    def _persist_session_turn(self, user_prompt: str, response) -> None:
+        """P8: user/assistant-Paar in den Session Store schreiben (fail-safe)."""
+        try:
+            from agent.session_store import get_store
+            store = get_store()
+            if not store.is_enabled():
+                return
+            sid = getattr(self, "_session_store_id", None)
+            if not sid:
+                sid = store.new_session()
+                self._session_store_id = sid
+            text = response if isinstance(response, str) else str(response or "")
+            store.record_turn(sid, user_prompt, text)
+        except Exception as exc:  # niemals den Chat brechen
+            logger.warning("Session-Store: Turn nicht persistiert: %s", exc)
+
     def chat(self, user_prompt: str, image_path: Optional[str] = None, progress_callback=None, stream_callback=None, stream_context: Optional[StreamingContext] = None, search_depth: Optional[int] = None, faiss_min_confidence: Optional[float] = None) -> str:
         """
         Hauptchat-Methode — Wrapper mit GARANTIERTER Follow-Up-Fragen-Generierung.
@@ -1539,6 +1555,11 @@ class AgentChatbotLogic(ChatbotLogic):
             stream_callback,
             stream_context,
         )
+
+        # P8 (2026-10-23): Session Store — Turn persistieren (frühere Chats
+        # werden per session_search/session_read wieder auffindbar).
+        # Darf den Chat NIE brechen: jeder Fehler wird nur geloggt.
+        self._persist_session_turn(user_prompt, response)
         
         # ====================================================================
         # GARANTIERTE Follow-Up-Fragen-Generierung (Post-Processing)
@@ -1606,6 +1627,103 @@ class AgentChatbotLogic(ChatbotLogic):
             f"Freigabe aktiv: {mode_label} für {result.get('granted_base_dir')}. "
             f"Du kannst die ursprüngliche Datei-Anfrage jetzt erneut stellen ({requested_path}). "
             "Hinweis: Dieser Zugriffsweg liefert nur Stream-Inhalt für die Antwort und speichert nichts im RAG."
+        )
+
+    def _try_handle_pending_vault_write_consent(self, user_prompt: str) -> Optional[str]:
+        """Apply pending Vault write requests when the user gives explicit consent.
+
+        P1 (2026-09-25): vault_write erzeugt nur eine ANFRAGE; erst hier —
+        auf explizite User-Bestätigung ('ja, in den Vault schreiben') — wird
+        tatsächlich in C:/Users/Obsidian/Coding geschrieben. 'nein' verwirft.
+        """
+        if not self.agent_toolkit or not hasattr(self.agent_toolkit, "get_pending_vault_write"):
+            return None
+
+        pending = self.agent_toolkit.get_pending_vault_write()
+        if not pending:
+            return None
+
+        text = (user_prompt or "").strip().lower()
+        if not text:
+            return None
+
+        # Ablehnung hat Vorrang (klare Negation → sofort verwerfen)
+        deny_tokens = ["nein", "ablehnen", "verwerfen", "nicht schreiben", "don't", "deny"]
+        if any(token in text for token in deny_tokens):
+            self.agent_toolkit.clear_pending_vault_write()
+            return (
+                f"Vault-Write verworfen: {pending.get('path')}. "
+                "Nichts wurde geschrieben. Wenn du es doch speichern willst, "
+                "bitte die Lektion erneut anfragen."
+            )
+
+        # Zustimmung: explizites Ja ODER 'in den Vault schreiben' / 'bestätigen'
+        approve = (
+            any(token in text for token in ["ja", "bestätig", "yes", "ok", "okay"])
+            and any(token in text for token in ["vault", "schreib", "notiz", "speichern", "ja", "bestätig", "ok", "yes"])
+            or "in den vault schreiben" in text
+            or "bestätig" in text
+        )
+        if not approve:
+            return None
+
+        result = self.agent_toolkit.confirm_vault_write()
+        if not result.get("success"):
+            return f"Vault-Write fehlgeschlagen: {result.get('error', 'unbekannter Fehler')}"
+
+        return (
+            f"✅ Lektion gespeichert: {result.get('path')} "
+            f"({result.get('action')} — {result.get('bytes_written')} Bytes, "
+            f"SHA-256: {str(result.get('post_sha256') or '')[:12]}…)\n"
+            "Der Write wurde atomar ausgeführt (tmp + os.replace). "
+            "Die Notiz liegt jetzt im Obsidian-Vault und ist für Cline/Hermes/homebot geteilter Speicher."
+        )
+
+    def _try_handle_pending_skill_consent(self, user_prompt: str) -> Optional[str]:
+        """Apply pending Skill save/delete when the user gives explicit consent.
+
+        P6 (2026-09-26): save_skill/delete_skill erzeugen nur eine ANFRAGE;
+        erst hier — auf explizite User-Bestätigung — wird geschrieben/gelöscht.
+        'nein' verwirft.
+        """
+        if not self.agent_toolkit or not hasattr(self.agent_toolkit, "get_pending_skill_op"):
+            return None
+        pending = self.agent_toolkit.get_pending_skill_op()
+        if not pending:
+            return None
+        text = (user_prompt or "").strip().lower()
+        if not text:
+            return None
+        # Ablehnung hat Vorrang
+        deny_tokens = ["nein", "ablehnen", "verwerfen", "don't", "deny"]
+        if any(token in text for token in deny_tokens):
+            self.agent_toolkit.clear_pending_skill_op()
+            return (
+                f"Skill-Operation verworfen: {pending.get('name')}. "
+                "Nichts wurde geschrieben. Wenn du es doch willst, bitte erneut anfragen."
+            )
+        # Zustimmung: explizites Ja (mit skill-Kontext oder einfachem 'ja')
+        approve = (
+            any(token in text for token in ["ja", "bestätig", "yes", "ok", "okay"])
+        )
+        if not approve:
+            return None
+        result = self.agent_toolkit.confirm_skill_op()
+        if not result.get("success"):
+            return f"Skill-Operation fehlgeschlagen: {result.get('error', 'unbekannter Fehler')}"
+        action = result.get("action", "save")
+        if action == "delete":
+            return (
+                f"🗑 Skill gelöscht: {result.get('path')} "
+                f"(SHA-256 vorher: {str(result.get('pre_sha256') or '')[:12]}…)"
+            )
+        return (
+            f"✅ Skill gespeichert: {result.get('path')} "
+            f"({result.get('action')} — {result.get('bytes_written')} Bytes, "
+            f"SHA-256: {str(result.get('post_sha256') or '')[:12]}…)\n"
+            "Der Write wurde atomar ausgeführt (tmp + os.replace). "
+            "Der Skill liegt jetzt in config/skills/ und steht dem Agenten bei "
+            "passenden Anfragen automatisch als Verfahrensreferenz zur Verfügung."
         )
 
     def _extract_windows_file_path(self, user_prompt: str) -> Optional[str]:
@@ -1692,6 +1810,24 @@ class AgentChatbotLogic(ChatbotLogic):
             self.message_history.append({"role": "assistant", "content": permission_reply})
             self.last_followup_questions = []
             return permission_reply
+
+        # ✅ P1 (2026-09-25): Vault-Write-Gate — Bestätigung verwaltet der Chat,
+        #    nicht das Modell (keine Silent-Writes in 20-wissen/)
+        vault_reply = self._try_handle_pending_vault_write_consent(user_prompt)
+        if vault_reply is not None:
+            self.message_history.append({"role": "user", "content": user_prompt})
+            self.message_history.append({"role": "assistant", "content": vault_reply})
+            self.last_followup_questions = []
+            return vault_reply
+
+        # ✅ P6 (2026-09-26): Skill-Write-Gate — Bestätigung verwaltet der Chat,
+        #    nicht das Modell (keine Silent-Writes in config/skills/)
+        skill_reply = self._try_handle_pending_skill_consent(user_prompt)
+        if skill_reply is not None:
+            self.message_history.append({"role": "user", "content": user_prompt})
+            self.message_history.append({"role": "assistant", "content": skill_reply})
+            self.last_followup_questions = []
+            return skill_reply
 
         direct_file_reply = self._try_direct_local_file_query(user_prompt)
         if direct_file_reply is not None:

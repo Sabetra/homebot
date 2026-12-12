@@ -42,6 +42,7 @@ from finance.series_engine import (
     expand_series,
     next_occurrences,
 )
+from finance.scenarios import apply_assumptions as _apply_scenario_assumptions
 
 logger = logging.getLogger(__name__)
 
@@ -2326,6 +2327,207 @@ class FinanceTools:
             "success": True,
             "count": len(rows),
             "suppressions": rows,
+        }
+
+    # ------------------------------------------------------------------
+    # Phase 3 (SDD_FINANZPLANUNG_PHASE3_2026-11-15): Szenario-What-If
+    #
+    # Deterministische Was-Waere-Engine: Baseline = cash_flow_forecast
+    # (include_series=True, SSoT); Annahmen wirken als Delta auf der
+    # Baseline (finance/scenarios.py). Konvention wie alle Finance-Tools.
+    # ------------------------------------------------------------------
+
+    def create_scenario(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Phase 3: Szenario anlegen (Name + optional Beschreibung)."""
+        name = str(params.get("name") or "").strip()
+        if not name:
+            return {
+                "success": False,
+                "error": "name ist erforderlich",
+                "error_class": "invalid_param",
+            }
+        description = str(params.get("description") or "").strip()
+        try:
+            scenario_id = self._db.create_scenario(name, description)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc), "error_class": "invalid_name"}
+        except LookupError as exc:
+            error_class = str(exc).split(":", 1)[0].strip() or "duplicate_name"
+            return {
+                "success": False,
+                "error": f"Szenario mit diesem Namen existiert bereits",
+                "error_class": error_class if error_class in ("duplicate_name",) else "duplicate_name",
+            }
+        return {"success": True, "scenario_id": scenario_id}
+
+    def list_scenarios(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Phase 3: Alle Szenarien inkl. Annahmen auflisten (Read-Tool)."""
+        scenarios = self._db.list_scenarios()
+        return {"success": True, "count": len(scenarios), "scenarios": scenarios}
+
+    def delete_scenario(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Phase 3: Szenario loeschen (Annahmen via Cascade)."""
+        scenario_id = self._coerce_int_param(params.get("scenario_id"))
+        if scenario_id is None or int(scenario_id) <= 0:
+            return {
+                "success": False,
+                "error": "scenario_id ist erforderlich",
+                "error_class": "invalid_param",
+            }
+        deleted = self._db.delete_scenario(int(scenario_id))
+        if not deleted:
+            return {
+                "success": False,
+                "error": f"keines Szenario mit id={int(scenario_id)} gefunden",
+                "error_class": "unknown_scenario",
+            }
+        return {"success": True}
+
+    def set_scenario_assumptions(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Phase 3: Annahmen eines Szenarios atomar ersetzen (All-or-Nothing)."""
+        scenario_id = self._coerce_int_param(params.get("scenario_id"))
+        if scenario_id is None or int(scenario_id) <= 0:
+            return {
+                "success": False,
+                "error": "scenario_id ist erforderlich",
+                "error_class": "invalid_param",
+            }
+        assumptions = params.get("assumptions")
+        if not isinstance(assumptions, list):
+            return {
+                "success": False,
+                "error": "assumptions muss eine Liste sein (leere Liste loescht alle)",
+                "error_class": "invalid_assumption",
+            }
+        try:
+            count = self._db.set_scenario_assumptions(int(scenario_id), assumptions)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc), "error_class": "invalid_assumption"}
+        except LookupError as exc:
+            error_class = str(exc).split(":", 1)[0].strip() or "unknown_scenario"
+            if error_class not in ("duplicate_name", "unknown_scenario"):
+                error_class = "unknown_scenario"
+            return {"success": False, "error": str(exc), "error_class": error_class}
+        return {"success": True, "count": count}
+
+    def run_scenario_simulation(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Phase 3: Was-Waere-Simulation auf der SSoT-Baseline.
+
+        Baseline = ``cash_flow_forecast(include_series=True)`` (byte-
+        kompatibler Kern); die Szenario-Annahmen wirken als Delta darauf
+        (finance/scenarios.py, deterministisch). Ohne ``scenario_id`` wird
+        nur die Baseline ausgewertet (Metriken bleiben None).
+
+        Parameters: scenario_id? (int), forecast_months 1-24 (6), iban?,
+        reference_date 'YYYY-MM-DD' (heute).
+        """
+        scenario_raw = params.get("scenario_id")
+        scenario_id: Optional[int] = None
+        if scenario_raw is not None:
+            scenario_id = self._coerce_int_param(scenario_raw)
+            if scenario_id is None or int(scenario_id) <= 0:
+                return {
+                    "success": False,
+                    "error": "scenario_id muss eine positive Ganzzahl sein",
+                    "error_class": "invalid_param",
+                }
+
+        base_params: Dict[str, Any] = {"include_series": True}
+        if params.get("forecast_months") is not None:
+            base_params["forecast_months"] = params["forecast_months"]
+        if params.get("reference_date") is not None:
+            base_params["reference_date"] = params["reference_date"]
+        if params.get("iban") is not None:
+            base_params["iban"] = params["iban"]
+
+        base = self.cash_flow_forecast(base_params)
+        if not isinstance(base, dict) or not base.get("success"):
+            return {
+                "success": False,
+                **{k: v for k, v in (base or {}).items() if k != "months"},
+                "error_class": (base or {}).get("error_class", "no_data"),
+            }
+
+        results = base.get("results") or []
+        if not results:
+            return {"success": False, "error": "keine Prognose-Daten", "error_class": "no_data"}
+
+        iban_raw = str(params.get("iban") or "").strip()
+        try:
+            if len(results) == 1:
+                chosen = results[0]
+            elif iban_raw:
+                target_currency = next(
+                    (
+                        acct.currency
+                        for acct in self._db.list_accounts()
+                        if _normalize_iban(acct.iban) == _normalize_iban(iban_raw)
+                        and _normalize_iban(acct.iban)
+                    ),
+                    None,
+                )
+                chosen = next((r for r in results if str(r.get("currency")) == str(target_currency)), None)
+                if target_currency is None or chosen is None:
+                    return {
+                        "success": False,
+                        "error": f"kein Konto mit dieser IBAN bzw. keine Prognose fuer diese Waehrung",
+                        "error_class": "no_data",
+                    }
+            else:
+                currencies = [str(r.get("currency")) for r in results]
+                return {
+                    "success": False,
+                    "error": (
+                        f"mehrere Waehrungen vorhanden ({', '.join(currencies)}); "
+                        "iban angeben, um ein Konto auszuwaehlen"
+                    ),
+                    "error_class": "multi_currency",
+                    "currencies": currencies,
+                }
+        except LookupError as exc:
+            return {"success": False, "error": str(exc), "error_class": "no_data"}
+
+        months_base = chosen.get("months") or []
+
+        assumptions: List[Dict[str, Any]] = []
+        if scenario_id is not None:
+            try:
+                match = next(
+                    (s for s in self._db.list_scenarios() if int(s["id"]) == int(scenario_id)),
+                    None,
+                )
+            except Exception as exc:  # pragma: no cover — DAO-Interna
+                return {"success": False, "error": str(exc), "error_class": "unknown_scenario"}
+            if match is None:
+                return {
+                    "success": False,
+                    "error": f"keines Szenario mit id={int(scenario_id)} gefunden",
+                    "error_class": "unknown_scenario",
+                }
+            assumptions = list(match.get("assumptions") or [])
+
+        start_balance_raw: Any = None
+        balance_payload = base.get("balance")
+        if isinstance(balance_payload, dict):
+            start_balance_raw = balance_payload.get("start_balance")
+
+        try:
+            out = _apply_scenario_assumptions(
+                months_base,
+                assumptions,
+                start_balance=(float(start_balance_raw) if isinstance(start_balance_raw, (int, float)) else None),
+            )
+        except ValueError as exc:
+            return {"success": False, "error": str(exc), "error_class": "invalid_assumption"}
+
+        return {
+            "success": True,
+            "scenario_id": scenario_id,
+            "reference_date": base.get("reference_date"),
+            "forecast_months": len(months_base),
+            "months_base": months_base,
+            "months_scenario": out["months"],
+            "metrics": out["metrics"],
         }
 
     def update_manual_series(self, params: Dict[str, Any]) -> Dict[str, Any]:

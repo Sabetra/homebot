@@ -236,3 +236,36 @@ Skala: 1 (schwach) bis 7 (stark).
 0 statische Fehler in allen geänderten Python-Dateien
 DE/EN/BG Locale-JSON erfolgreich geparst
 ```
+
+---
+
+## 6. Bekannter Bug: fehlende Spalte `care_notes` (Stand 2026-10-02)
+
+**Symptom:** Wellbeing-Tab bricht beim Speichern einer Session;
+Log: `no such column: care_notes`.
+
+**Root Cause (verifiziert):** `wellbeing_db.py` schreibt/liest
+`session_interactions.care_notes` (L. 2027, 2461), aber die
+Live-DB (`~/.local/share/homebot_dbs/wellbeing_store.db`) hat in
+`session_interactions` noch die alte Spalte `therapeutic_notes`
+(geprüft per `PRAGMA table_info`). Für `wellbeing_sessions`
+gibt es die Rename-Migration `_migrate_rename_goals_column`
+(2026-09-01, Scope-B C6); für `session_interactions` fehlt die
+entsprechende Migration.
+
+**Fix (umgesetzt 2026-10-02, verifiziert):** Idempotente
+Rename-Migration `_migrate_rename_interactions_notes()` nach dem
+Muster von `_migrate_rename_goals_column` (L. 811), neu in
+`wellbeing_db.py`:
+`PRAGMA table_info(session_interactions)` → falls `therapeutic_notes`
+vorhanden und `care_notes` fehlt →
+`ALTER TABLE session_interactions RENAME COLUMN
+therapeutic_notes TO care_notes` (SQLite ≥ 3.25; bei uns 3.53 →
+Daten erhalten). In den Migrations-Block (~L. 649–653) eingehängt,
+direkt nach `_migrate_rename_goals_column()`.
+**Verifiziert:** auf Kopie der Live-DB: 2715 Zeilen erhalten,
+`therapeutic_notes` → `care_notes`, idempotent (2× Lauf), frische DB =
+No-Op; 155/155 Tests inkl. `test_wellbeing_schema_migration.py` PASS.
+Nicht gewählt: Code zurück auf `therapeutic_notes` (bricht neue DBs,
+deren `CREATE TABLE` schon `care_notes` hat, und revidiert die
+bewusste De-Klinifizierung vom 2026-09-01).

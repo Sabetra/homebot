@@ -1,7 +1,9 @@
 """Taegliches Datenbank-Backup fuer die produktiven homebot-Datenbanken.
 
 Sichert alle produktiven SQLite-Datenbanken (Quelle: utils/db_path_resolver,
-also das .db_root-Ziel) konsistent nach ~/homebot_backups/db/auto/
+also das .db_root-Ziel; Ausnahme finance.db = LIVE-Pfad im Repo, s.
+_finance_live_path() und docs/03_FINANCE_MODULE.md §24) konsistent nach
+~/homebot_backups/db/auto/
 (Override: Env HOMEBOT_BACKUP_ROOT) in tagesdatierte Ordner und rotiert alte Staende.
 
 Warum VACUUM INTO statt Dateikopie:
@@ -44,7 +46,6 @@ if str(_REPO_ROOT) not in sys.path:
 from utils.db_path_resolver import (  # noqa: E402
     get_agent_rag_path,
     get_chat_history_path,
-    get_finance_path,
     get_wellbeing_path,
     get_rag_store_path,
     get_web_policy_path,
@@ -55,6 +56,22 @@ BACKUP_ROOT = Path(os.environ.get("HOMEBOT_BACKUP_ROOT") or (Path.home() / "home
 LOG_FILE = Path(os.environ.get("HOMEBOT_BACKUP_LOG") or (Path.home() / "homebot_backups" / "db_backup.log"))
 KEEP_GENERATIONS = 7
 MIN_FREE_BYTES = 2 * 1024**3  # 2 GB Sicherheitsreserve auf der Zielplatte
+
+
+def _finance_live_path() -> Path:
+    """LIVE-Finance-DB: Env ``FINANCE_DB_PATH`` > ``<repo>/database/finance.db``.
+
+    Bewusst NICHT ``utils.db_path_resolver.get_finance_path()``: Der Resolver
+    loest auf ``~/.local/share/homebot_dbs`` auf — die ALT-KOPIE (Stand
+    2026-04-30, verwaist seit dem 2026-08-10-DB-Wurzel-Split). Genau diese
+    Audit-Falle dokumentiert ``docs/03_FINANCE_MODULE.md`` §24. Die LIVE-DB,
+    die FinanceTools/FinanceDB lesen (``finance/db_schema.py::_DEFAULT_DB_PATH``),
+    liegt repo-intern unter ``database/finance.db``.
+    """
+    env = os.environ.get("FINANCE_DB_PATH", "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    return (_REPO_ROOT / "database" / "finance.db").resolve()
 
 
 def _log(message: str) -> None:
@@ -69,12 +86,16 @@ def _log(message: str) -> None:
 
 
 def _backup_sources() -> list[tuple[str, Path]]:
-    """(Zielname, Quellpfad) aller produktiven DBs — Quelle ist der Resolver."""
+    """(Zielname, Quellpfad) aller produktiven DBs — Quelle ist der Resolver.
+
+    finance.db ist die bewusste Ausnahme: LIVE-Pfad (Env FINANCE_DB_PATH >
+    repo/database/finance.db), NICHT der Resolver — s. _finance_live_path().
+    """
     return [
         ("rag_store.db", get_rag_store_path()),
         ("wellbeing_store.db", get_wellbeing_path()),
         ("chat_history.db", get_chat_history_path()),
-        ("finance.db", get_finance_path()),
+        ("finance.db", _finance_live_path()),
         ("web_policy.db", get_web_policy_path()),
         ("agent_rag_store.db", get_agent_rag_path()),
     ]

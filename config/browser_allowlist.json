@@ -1,0 +1,9 @@
+{
+  "allowed_domains": [
+    "127.0.0.1",
+    "localhost",
+    "0.0.0.0"
+  ],
+  "comment": "P3 Browser-Engine (2026-09-25): Domains die browser_navigate LADEN darf. Default: nur Loopback (lokale/Test-Server). Neue Domains hier explizit hinzufuegen — subdomain.example.com wird erlaubt, wenn 'example.com' steht.",
+  "updated_at": "2026-09-25"
+}

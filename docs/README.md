@@ -103,6 +103,12 @@ Bei neuen Docs:
   psych 13.746/35, chat 474/6, finance 23.236/20); Rotation mit 8 Staenden getestet.
 - **Grenze:** gleiche Platte — schuetzt gegen Softwarefehler und Loeschung,
   nicht gegen Plattenausfall.
+- **⚠ NACHTRAG 2026-10-12 (Audit-Falle):** Die gesicherte "finance" ist die
+  ALT-KOPIE unter `homebot_dbs` (Stand nur bis 2026-04-30). Die LIVE-DB
+  `C:\Users\bot6\database\finance.db` (Stand 2026-08-31, wird von
+  FinanceTools/FinanceDB gelesen) hat **kein** automatisches `db_backup.py`-
+  Backup. Verboten: `get_finance_path()` für Live-Reads/Backups. Ticket +
+  Regeln: `03_FINANCE_MODULE.md` §24, `AGENTS.md` §Bekannte Probleme.
 
 ### 2026-08-10 – DB-Wurzel-Split behoben (Root-Cause + Datenumzug)
 

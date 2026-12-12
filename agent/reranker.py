@@ -34,6 +34,69 @@ from utils.rank_fusion import fuse_dicts
 logger = logging.getLogger(__name__)
 
 # ============================================================================
+# CUDA DLL search path (Windows) — required for the onnxruntime-gpu CUDA EP
+# ============================================================================
+# onnxruntime-gpu ships onnxruntime_providers_cuda.dll in its capi/ dir, but
+# CUDNN (cudnn64_9.dll) + its deps live in site-packages/torch/lib.  Without
+# adding torch/lib to the Windows DLL search path, CUDA EP init fails with
+#   "Could not find any of the following (CUDNN_LIBRARY=...)"
+# and ORT silently falls back to CPUExecutionProvider -- even when free VRAM
+# is available.  This is a process-wide, one-time setup and must run BEFORE
+# any ORT CUDA session is created (the CUDA EP DLL is loaded at session-
+# creation time, not at import time).
+#
+# Verified 2026-10-02: torch/lib on the search path makes the CUDA EP
+# initialize and run on the AUX GPU (RTX 3060 Ti).  See
+# test_output/_dllpath_fix_test.py.
+
+_DLL_SEARCH_PATH_SET = False
+
+
+def _ensure_cuda_dll_search_path() -> None:
+    """Add torch/lib and CUDA bin to the Windows DLL search path (idempotent).
+
+    No-op on non-Windows or when already applied.  Locates torch/lib via
+    ``site.getsitepackages()`` WITHOUT importing torch (keeps module import
+    light).  Safe to call repeatedly (guarded by a module flag).
+    """
+    global _DLL_SEARCH_PATH_SET
+    if _DLL_SEARCH_PATH_SET:
+        return
+    _DLL_SEARCH_PATH_SET = True
+    if os.name != "nt" or not hasattr(os, "add_dll_directory"):
+        return
+    candidates: List[str] = []
+    try:
+        import site
+
+        for _sp in site.getsitepackages():
+            _p = os.path.join(_sp, "torch", "lib")
+            if os.path.isdir(_p):
+                candidates.append(_p)
+    except Exception:  # pragma: no cover - defensive
+        pass
+    candidates += [
+        r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4\bin",
+        r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6\bin",
+        r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin",
+        r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.2\bin",
+    ]
+    _added = 0
+    for _d in candidates:
+        if os.path.isdir(_d):
+            try:
+                os.add_dll_directory(_d)
+                _added += 1
+            except OSError:  # pragma: no cover - defensive
+                pass
+    if _added:
+        logger.debug(f"[Reranker] CUDA DLL search path: added {_added} dir(s)")
+
+
+_ensure_cuda_dll_search_path()
+
+
+# ============================================================================
 # SOTA: CPU Thread Configuration for Reranker Inference
 # ============================================================================
 #
@@ -128,18 +191,28 @@ def _cpu_inference_context(num_threads: int = _RERANKER_CPU_THREADS) -> Generato
 # ── SOTA Device Placement (2026) ──────────────────────────────────────────
 # Architecture: PyTorch CrossEncoder on CPU (tokenizer + ONNX export + fallback),
 # ONNX Runtime session on GPU (CUDAExecutionProvider) for inference.
-# Only ONE copy of the model lives on GPU (~2.2 GB VRAM for BGE-v2-m3).
+# Only ONE copy of the model lives on GPU (~2.2 GB VRAM for BGE-v2-m3 FP32,
+# ~1.1 GB for the FP16 variant which is preferred when present).
 #
-# VRAM Budget (dynamic, auto-detected at load time):
-#   - Detects actual free VRAM via torch.cuda.mem_get_info()
-#   - LLM loaded: ~3-4 GB for reranker (model + workspace)
-#   - LLM NOT loaded: up to ~20+ GB for reranker (no fragmentation issues)
+# VRAM Budget (2026-10-02, need-based — Details in _detect_gpu_mem_limit):
+#   - weights:  tatsächliche ONNX-Cache-Dateigröße (FP16 bevorzugt)
+#   - GPU nur, wenn free >= weights + activation(batch) + 0,4 GB Marge
+#   - Batch-Cap 32/8 wird aus der freien VRAM abgeleitet (adaptiv)
+#   - Fallback-Kette: ONNX-GPU → ONNX-CPU (einmaliger Retry) → PyTorch-CPU
 #   - Arena strategy: kNextPowerOfTwo to prevent fragmentation OOM
-#   - 1 GB headroom reserved for CUDA context and driver
+#
+# ENV-Overrides: RERANKER_DEVICE, RERANKER_MIN_FREE_GB, RERANKER_HEADROOM_GB
+# (Default 0,3 = zusätzliche Marge), RERANKER_GPU_MEM_LIMIT_GB (Limit pinnen).
+#
+# Die Legacy-"3 GB LLM-Headroom"-Reservierung ist ENTFERNT: auf der
+# dedizierten AUX-GPU (RTX 3060 Ti) läuft kein LLM; sie hat den Reranker
+# um die VRAM seiner eigenen Gewichte gebracht (gpu_mem_limit 0-1 GB <
+# 2,1 GB Gewichte → CUDA-Session-OOM → stiller PyTorch-CPU-Fallback).
 #
 # The reranker and LLM run SEQUENTIALLY (reranker scores BEFORE LLM generates),
-# so their inference VRAM peaks don't overlap. The persistent 2.2 GB model
-# allocation coexists with the LLM's static KV-cache allocation.
+# so their inference VRAM peaks don't overlap. LM Studio belegt die AUX-GPU
+# mit (Teil-)Offloads des Agent-LLMs — das Budget misst die freie VRAM
+# therefore zum Load-Zeitpunkt und berücksichtigt das automatisch.
 #
 # Speedup: ONNX GPU vs ONNX CPU ≈ 10-50x for batch inference (5k+ pairs).
 # Ref: Xiao et al. 2024, "C-Pack"; Microsoft ONNX Runtime GPU Benchmarks 2025.
@@ -267,6 +340,7 @@ class CrossEncoderReranker:
         self._onnx_input_names: List[str] = []  # ONNX model input tensor names
         self._activation_fn: Any = None  # Post-ONNX activation (e.g. sigmoid for BGE)
         self._onnx_on_gpu: bool = False  # Whether ONNX session uses CUDAExecutionProvider
+        self._onnx_batch_cap: int = 32  # GPU-Batch-Cap (8/32), vom VRAM-Budget beim Load gesetzt
         self._load_lock = threading.Lock()  # Guard for lazy-init / unload
 
         # LAZY: Model is NOT loaded here.  First call to rerank/score
@@ -410,19 +484,52 @@ class CrossEncoderReranker:
             return
 
         # ── ONNX cache path ───────────────────────────────────────
+        # FP32 is the canonical (and DEFAULT) variant.  FP16 halves weight
+        # VRAM (~1.1 GB vs ~2.1 GB for BGE-v2-m3) but is DISABLED by default
+        # since 2026-10-02: the float16 conversion yields a graph ORT-GPU
+        # rejects (FP32 type constraints around Cast/LayerNorm/Add), and the
+        # safe fallback (ONNX-CPU, then PyTorch-CPU) is ~10-30x faster than
+        # PyTorch alone.  Opt back in with RERANKER_ENABLE_FP16=1 once the
+        # graph issue is fixed.  Both variants are device-agnostic (same file
+        # for CPU & GPU sessions).
         safe_name = model_name.replace("/", "--")
         onnx_dir = os.path.join(
             os.path.expanduser("~"), ".cache", "reranker_onnx", safe_name
         )
-        onnx_path = os.path.join(onnx_dir, "model.onnx")
+        fp16_path = os.path.join(onnx_dir, "model_fp16.onnx")
+        fp32_path = os.path.join(onnx_dir, "model.onnx")
 
-        # ── Export if not cached ──────────────────────────────────
-        if not os.path.exists(onnx_path):
-            self._export_to_onnx(onnx_path)
+        # ── Ensure FP32 cache exists (canonical) ──
+        if not os.path.exists(fp32_path):
+            self._export_to_onnx(fp32_path)
+
+        # ── FP16 selection (opt-in; best-effort; FP32 is the fallback) ──
+        use_fp16 = False
+        if self._fp16_enabled():
+            if os.path.exists(fp16_path):
+                use_fp16 = True
+            elif os.path.exists(fp32_path):
+                use_fp16 = self._convert_to_fp16(fp32_path, fp16_path)
+        onnx_path = fp16_path if use_fp16 else fp32_path
+        if not use_fp16:
+            logger.debug(
+                "[Reranker] Using FP32 ONNX "
+                f"({'FP16 disabled by default' if not self._fp16_enabled() else 'FP16 conversion failed'}); "
+                f"path={onnx_path}"
+            )
 
         if not os.path.exists(onnx_path):
             logger.debug("[Reranker] ONNX export failed, using PyTorch")
             return
+
+        # ── Release cold AUX models before the first ONNX load ─────
+        # Idempotent + fail-soft: on the 8 GB AUX GPU this can free 1-3 GB
+        # right when the reranker needs its arena.
+        try:
+            from utils.aux_model_release import release_cold_aux_models
+            release_cold_aux_models(reason="reranker_onnx_load")
+        except Exception:
+            pass
 
         # ── Auto-detect execution providers (GPU → CPU fallback) ──
         available_providers = ort.get_available_providers()
@@ -445,10 +552,13 @@ class CrossEncoderReranker:
             # ORT_SEQUENTIAL avoids unnecessary inter-op overhead.
             sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
 
-            # ── Dynamic VRAM budget ───────────────────────────────
-            # Detect actual free VRAM instead of hardcoding.
-            # Returns 0 when insufficient VRAM → fall back to CPU.
-            gpu_mem_limit = self._detect_gpu_mem_limit()
+            # ── Need-based VRAM budget (2026-10-02) ────────────────
+            # Budget = actual ONNX weight size + activation estimate + margin
+            # (see _detect_gpu_mem_limit).  Returns 0 when the free VRAM
+            # cannot cover the need → fall back to CPU.
+            gpu_mem_limit = self._detect_gpu_mem_limit(
+                weights_bytes=self._dir_total_bytes(onnx_dir)
+            )
             if gpu_mem_limit <= 0:
                 # Not enough VRAM → fall back to CPU ONNX
                 use_cuda = False
@@ -525,9 +635,43 @@ class CrossEncoderReranker:
                     f"inputs={self._onnx_input_names}, ~3x faster than PyTorch)"
                 )
         except Exception as e:
-            logger.warning(f"[Reranker] ONNX session load failed: {e}")
-            self._onnx_session = None
-            self._onnx_on_gpu = False
+            if use_cuda:
+                # Fallback chain: ONNX-GPU → ONNX-CPU (~3x faster than
+                # PyTorch) → PyTorch-CPU.  A CUDA session failure (typically
+                # arena OOM) must not drop straight to the slow PyTorch path.
+                logger.warning(
+                    f"[Reranker] ONNX GPU session failed ({e}) "
+                    "→ retrying with ONNX-CPU"
+                )
+                try:
+                    sess_opts.intra_op_num_threads = _RERANKER_CPU_THREADS
+                    sess_opts.inter_op_num_threads = _RERANKER_INTEROP_THREADS
+                    self._onnx_session = ort.InferenceSession(
+                        onnx_path, sess_opts, providers=["CPUExecutionProvider"]
+                    )
+                    self._onnx_on_gpu = False
+                    self._tokenizer = self._model.tokenizer
+                    self._onnx_input_names = [
+                        i.name for i in self._onnx_session.get_inputs()
+                    ]
+                    self._activation_fn = getattr(
+                        self._model, 'default_activation_function', None
+                    )
+                    logger.info(
+                        f"⚡ ONNX Runtime CPU loaded (retry) for {model_name} "
+                        f"(threads={_RERANKER_CPU_THREADS})"
+                    )
+                except Exception as e2:
+                    logger.warning(
+                        f"[Reranker] ONNX-CPU retry also failed ({e2}) "
+                        "→ falling back to PyTorch-CPU"
+                    )
+                    self._onnx_session = None
+                    self._onnx_on_gpu = False
+            else:
+                logger.warning(f"[Reranker] ONNX session load failed: {e}")
+                self._onnx_session = None
+                self._onnx_on_gpu = False
 
     def _export_to_onnx(self, onnx_path: str) -> None:
         """Export the PyTorch CrossEncoder to ONNX format.
@@ -597,44 +741,117 @@ class CrossEncoderReranker:
                     pass
 
     @staticmethod
-    def _detect_gpu_mem_limit() -> int:
-        """Detect available GPU VRAM and return a safe ONNX arena limit.
+    def _fp16_enabled() -> bool:
+        """FP16 variant opt-in flag (DISABLED by default since 2026-10-02).
 
-        Uses PyTorch's CUDA memory API to check actual free VRAM at load time.
-        This adapts automatically:
-          - LLM loaded (~20 GB used): returns 0 → caller must fall back to CPU
-          - LLM NOT loaded (VRAM free): returns ~20 GB for reranker
-          - No GPU / detection fails: returns 0 (safe: CPU fallback)
+        The float16 conversion yields a graph ORT-GPU rejects (FP32 type
+        constraints around Cast/LayerNorm/Add), so the safe default is FP32 +
+        the ONNX-CPU → PyTorch-CPU fallback chain.  Set ``RERANKER_ENABLE_FP16``
+        to 1/true/yes/on to opt back in once the graph issue is fixed.
+        """
+        return (
+            os.environ.get("RERANKER_ENABLE_FP16", "0").strip().lower()
+            in ("1", "true", "yes", "on")
+        )
+
+    @staticmethod
+    def _convert_to_fp16(fp32_path: str, fp16_path: str) -> bool:
+        """Convert an FP32 ONNX model to FP16 (halves weight VRAM/RAM).
+
+        Best-effort: any failure (missing converter, unsupported op) leaves
+        the caller on the FP32 model — never corrupts the cache.
+        """
+        try:
+            import onnx
+            from onnxconverter_common import float16
+            model = onnx.load(fp32_path)
+            model_fp16 = float16.convert_float_to_float16(
+                model, keep_io_types=True
+            )
+            onnx.save(model_fp16, fp16_path)
+            size_mb = os.path.getsize(fp16_path) / 1024**2
+            logger.info(
+                f"✅ ONNX FP16 model created: {fp16_path} ({size_mb:.1f}MB)"
+            )
+            return True
+        except Exception as e:
+            logger.debug(f"[Reranker] FP16 conversion failed (using FP32): {e}")
+            if os.path.exists(fp16_path):
+                try:
+                    os.remove(fp16_path)
+                except OSError:
+                    pass
+            return False
+
+    # ── VRAM-Budget (ONNX-GPU-Reranker, SOTA 2026-10-02) ───────────────────
+    # Budget nach *tatsächlichem* Bedarf statt "freie VRAM minus 3 GB
+    # Legacy-Headroom" (siehe CONFIGURATION oben):
+    #   need(batch) = weights + activation(batch) + Marge
+    #   - weights:    tatsächliche ONNX-Cache-Dateigröße (FP16 bevorzugt)
+    #   - activation: Attention-Peak (BGE-v2-m3, 16 Heads, seq≤512):
+    #                 batch 8 ≈ 0,2 GB, batch 32 ≈ 0,4 GB (konservativ)
+    #   - Marge:      0,4 GB (CUDA-Kontext/cuDNN/ORT-Arena)
+    #                 + RERANKER_HEADROOM_GB (Default 0,3 GB)
+    # GPU nur, wenn free >= need; Batch-Cap 32/8 aus der freien VRAM abgeleitet.
+    _CTX_MARGIN_GB = 0.4
+    _ACT_BYTES = {8: int(0.2 * 1024**3), 32: int(0.4 * 1024**3)}
+    _SOFT_CAP_BYTES = 8 * 1024**3
+
+    @staticmethod
+    def _dir_total_bytes(path_dir: str) -> Optional[int]:
+        """Gesamtgröße aller Dateien eines ONNX-Cache-Ordners (Graph + External Data)."""
+        try:
+            total = 0
+            for fn in os.listdir(path_dir):
+                fp = os.path.join(path_dir, fn)
+                if os.path.isfile(fp):
+                    total += os.path.getsize(fp)
+            return total
+        except OSError:
+            return None
+
+    def _detect_gpu_mem_limit(self, weights_bytes: Optional[int] = None) -> int:
+        """Compute the ONNX GPU VRAM budget from the model's actual footprint.
+
+        The GPU is used only if the free VRAM covers the real need:
+            need(batch) = weights + activation(batch) + margin
+        and the batch cap is derived from the free VRAM:
+            free >= need(32) -> cap 32,  free >= need(8) -> cap 8,  else 0 (CPU)
 
         Operator overrides:
           - ``RERANKER_DEVICE=cpu`` forces CPU regardless of free VRAM.
-          - ``RERANKER_HEADROOM_GB`` (default 3.0) is reserved for KV-cache
-            growth of a co-resident LLM. Set higher for large LLMs (e.g.
-            Gemma3-27B + 32 k context → 6.0).
-          - ``RERANKER_MIN_FREE_GB`` (default 2.8) is the minimum free
-            VRAM required before any GPU allocation is attempted.
+          - ``RERANKER_MIN_FREE_GB``: extra floor on free VRAM (default: none -
+            the computed need already is the floor).
+          - ``RERANKER_HEADROOM_GB`` (default 0.3): additional margin on top of
+            the need (legacy name: was a flat 3 GB reservation for a
+            co-resident LLM before 2026-10-02).
+          - ``RERANKER_GPU_MEM_LIMIT_GB``: pin the arena limit exactly
+            (still requires free VRAM >= pin + margin).
 
         Returns:
-          int: Byte budget for ONNX GPU arena.  **0 means 'do not use GPU'**.
+          int: Byte budget for the ONNX GPU arena.  **0 means 'do not use
+          GPU'** (caller falls back to ONNX-CPU, then PyTorch-CPU).
         """
         import os as _os
 
         override = (_os.getenv("RERANKER_DEVICE") or "").strip().lower()
         if override == "cpu":
-            logger.info("[Reranker] RERANKER_DEVICE=cpu → CPU forced")
+            logger.info("[Reranker] RERANKER_DEVICE=cpu -> CPU forced")
             return 0
 
-        try:
-            min_free_gb = float(_os.getenv("RERANKER_MIN_FREE_GB", "2.8"))
-        except ValueError:
-            min_free_gb = 2.8
-        try:
-            headroom_gb = float(_os.getenv("RERANKER_HEADROOM_GB", "3.0"))
-        except ValueError:
-            headroom_gb = 3.0
+        def _env_float(name: str, default: float) -> float:
+            try:
+                return float(_os.getenv(name, str(default)))
+            except ValueError:
+                return default
 
-        _MIN_FREE_FOR_GPU = int(min_free_gb * 1024 * 1024 * 1024)
-        _HEADROOM = int(headroom_gb * 1024 * 1024 * 1024)
+        headroom_gb = max(0.0, _env_float("RERANKER_HEADROOM_GB", 0.3))
+        min_free_gb = max(0.0, _env_float("RERANKER_MIN_FREE_GB", 0.0))
+        pinned_gb = max(0.0, _env_float("RERANKER_GPU_MEM_LIMIT_GB", 0.0))
+
+        margin_bytes = int(self._CTX_MARGIN_GB * 1024**3)
+        headroom_bytes = int(headroom_gb * 1024**3)
+        min_free_bytes = int(min_free_gb * 1024**3)
 
         try:
             import torch
@@ -650,39 +867,69 @@ class CrossEncoderReranker:
                 pass
             # Get actual free VRAM right now
             free_vram, total_vram = torch.cuda.mem_get_info(_aux_idx)
-            
+
+            if weights_bytes is None:
+                # Unbekannt (z. B. Test) -> konservativer BGE-v2-m3-FP32-Footprint
+                weights_bytes = int(2.1 * 1024**3)
+            weights_gb = weights_bytes / 1024**3
+
             logger.info(
                 f"🔍 GPU VRAM: {total_vram / 1024**3:.1f} GB total, "
-                f"{free_vram / 1024**3:.1f} GB free"
+                f"{free_vram / 1024**3:.1f} GB free | ONNX weights: "
+                f"{weights_gb:.2f} GB"
             )
 
-            if free_vram < _MIN_FREE_FOR_GPU:
+            def need_bytes(batch: int) -> int:
+                return (
+                    weights_bytes
+                    + int(self._ACT_BYTES[batch])
+                    + margin_bytes
+                    + headroom_bytes
+                )
+
+            if free_vram < need_bytes(8) or free_vram < min_free_bytes:
                 logger.info(
-                    f"⚠️ Free VRAM ({free_vram / 1024**3:.1f} GB) < "
-                    f"minimum {_MIN_FREE_FOR_GPU / 1024**3:.1f} GB "
-                    f"→ ONNX Reranker will use CPU (no GPU allocation)"
+                    f"⚠️ Free VRAM ({free_vram / 1024**3:.2f} GB) < "
+                    f"need (batch 8: {need_bytes(8) / 1024**3:.2f} GB, "
+                    f"min_free: {min_free_gb:.2f} GB) "
+                    f"-> ONNX Reranker uses CPU (no GPU allocation)"
                 )
                 return 0
 
-            # Use free VRAM minus headroom (reserved for KV-cache growth of
-            # any co-resident LLM); never exceed a soft 8 GB cap so that
-            # other components keep room to grow.
-            usable = int(free_vram - _HEADROOM)
-            soft_cap = 8 * 1024 * 1024 * 1024
-            if usable > soft_cap:
-                usable = soft_cap
-            if usable <= 0:
+            batch_cap = 32 if free_vram >= need_bytes(32) else 8
+
+            # Arena-Limit: etwas über dem echten Bedarf (Arena-Rundungs-Slack),
+            # aber nie mehr als free - Marge; 8-GB-Soft-Cap bleibt.
+            budget = min(
+                free_vram - margin_bytes - headroom_bytes,
+                weights_bytes + int(self._ACT_BYTES[batch_cap]) + int(0.2 * 1024**3),
+                self._SOFT_CAP_BYTES,
+            )
+            if pinned_gb > 0:
+                pinned_bytes = int(pinned_gb * 1024**3)
+                if free_vram - margin_bytes < pinned_bytes:
+                    logger.info(
+                        "⚠️ RERANKER_GPU_MEM_LIMIT_GB (%.2f GB) exceeds free "
+                        "VRAM (%.2f GB) -> CPU",
+                        pinned_gb, free_vram / 1024**3,
+                    )
+                    return 0
+                budget = pinned_bytes
+            if budget <= 0:
                 logger.info(
-                    "⚠️ Free VRAM minus headroom (%.1f GB - %.1f GB) ≤ 0 "
-                    "→ CPU",
-                    free_vram / 1024 ** 3, headroom_gb,
+                    "⚠️ Computed VRAM budget ≤ 0 (free %.2f GB, margin %.1f + "
+                    "headroom %.1f GB) -> CPU",
+                    free_vram / 1024**3, self._CTX_MARGIN_GB, headroom_gb,
                 )
                 return 0
+
+            self._onnx_batch_cap = batch_cap
             logger.info(
-                f"🎯 Reranker ONNX GPU VRAM budget: {usable / 1024**3:.1f} GB"
-                f" (headroom {headroom_gb:.1f} GB reserved)"
+                f"🎯 Reranker ONNX GPU VRAM budget: {budget / 1024**3:.2f} GB "
+                f"(weights {weights_gb:.2f} GB, batch cap {batch_cap}, "
+                f"margin {self._CTX_MARGIN_GB:.1f} + {headroom_gb:.1f} GB)"
             )
-            return usable
+            return int(budget)
 
         except Exception as e:
             logger.debug(f"[Reranker] GPU VRAM detection failed: {e}")
@@ -720,8 +967,10 @@ class CrossEncoderReranker:
             # With dynamic VRAM detection, we can use larger batches
             # when the LLM isn't loaded (more VRAM available).
             if self._onnx_on_gpu:
-                # Larger batches when plenty of VRAM is free
-                onnx_batch = min(batch_size, 32)
+                # Larger batches when plenty of VRAM is free.  The cap (8 or
+                # 32) was derived from the free VRAM at load time — see
+                # _detect_gpu_mem_limit — instead of a hard min(batch_size, 32).
+                onnx_batch = min(batch_size, self._onnx_batch_cap)
             else:
                 onnx_batch = batch_size
             try:

@@ -751,6 +751,16 @@ class ModelLoader:
     _supports_cache_prompt_arg: Optional[bool]
 
     def __new__(cls) -> 'ModelLoader':
+        # ── P2.5: LLM-Backend-Selektor (APP_LLM_BACKEND) ─────────────────
+        # "lmstudio" → OpenAI-kompatibler Backend (LmStudioBackend),
+        # "local" (Default) → dieser Singleton (llama.cpp).
+        # Kein stiller Failover: unbekannter Wert → RuntimeError laut.
+        try:
+            from scripts import model_loader_router as _router
+        except ImportError:
+            _router = None
+        if _router is not None and _router.resolve_backend() != _router.BACKEND_LOCAL:
+            return _router.select_llm_backend()
         with cls._instance_lock:
             if cls._instance is None:
                 instance = super().__new__(cls)

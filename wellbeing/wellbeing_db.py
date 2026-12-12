@@ -651,6 +651,10 @@ class WellbeingDatabase:
             # therapeutic_goals -> care_goals (De-Klinifizierung der Benennung).
             # Idempotent, Daten bleiben erhalten.
             self._migrate_rename_goals_column()
+            # Fix 2026-10-02: Analoges Rename in session_interactions
+            # (therapeutic_notes -> care_notes); schließt die Lücke, die
+            # "no such column: care_notes" beim Speichern einer Session verursachte.
+            self._migrate_rename_interactions_notes()
 
         # ── SOTA Upgrade: Schema Evolution VOR der Index-Erstellung ──
         # Bevor wir die Indizes für neuere Spalten (wie content_hash, simhash_*, created_at) 
@@ -832,6 +836,40 @@ class WellbeingDatabase:
                 conn.commit()
                 logger.info(
                     "Migration: wellbeing_sessions.therapeutic_goals -> care_goals "
+                    "(Daten erhalten)"
+                )
+
+    def _migrate_rename_interactions_notes(self) -> None:
+        """Migration: Rename Spalte ``therapeutic_notes`` zu ``care_notes``.
+
+        Scope-B (C6, 2026-09-01; Fix 2026-10-02): De-Klinifizierung der
+        Legacy-Benennung in der Tabelle ``session_interactions`` (Analogon
+        zu ``wellbeing_sessions.therapeutic_goals -> care_goals``).
+        ``ALTER TABLE ... RENAME COLUMN`` (seit SQLite 3.25; hier 3.49+/3.53)
+        erhält die Spaltendaten vollständig.  Idempotent: wird übersprungen,
+        wenn die alte Bezeichnung nicht mehr existiert oder die neue bereits
+        gesetzt ist.
+
+        Hintergrund: Der Code liest/schreibt seit C6 ``care_notes``
+        (``wellbeing_db.py`` INSERT/SELECT für session_interactions), aber
+        bestehende Datenbanken hielten die Legacy-Spalte ``therapeutic_notes``
+        -> ``no such column: care_notes`` beim Speichern einer Session.
+        """
+        with self.get_connection() as conn:
+            cols = {
+                row[1]
+                for row in conn.execute(
+                    "PRAGMA table_info(session_interactions)"
+                ).fetchall()
+            }
+            if "therapeutic_notes" in cols and "care_notes" not in cols:
+                conn.execute(
+                    "ALTER TABLE session_interactions "
+                    "RENAME COLUMN therapeutic_notes TO care_notes"
+                )
+                conn.commit()
+                logger.info(
+                    "Migration: session_interactions.therapeutic_notes -> care_notes "
                     "(Daten erhalten)"
                 )
 

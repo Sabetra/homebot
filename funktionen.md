@@ -1,4 +1,4 @@
-<!-- last-verified: 2026-09-16 -->
+<!-- last-verified: 2026-10-08 -->
 # Funktionen.md – Große & Komplexe Funktionen des Projekts
 
 > **Zweck:** Diese Datei fasst alle besonders großen/komplexen Funktionen zusammen, damit sie bei späteren Aufgaben schnell verstanden und bearbeitet werden können.
@@ -418,6 +418,7 @@ Flow: Quelle geändert (ChangeDetector) → PDF-Extraktion (Docling-Parallel) �
 | **Settlement** | Cross-Account Kreditkarten-Settlement **unterstützt**: `relink_all_transfers(max_days=5)` (`statement_settlements` + nature `settlement`), `detect_statement_settlement_gaps()` (read-only: `no_candidate`/`candidate_out_of_window`/`ambiguous_in_window`/`single_candidate_in_window`) |
 | **Grenzen** | Fenster (Default 5 Tage), exakte Cents-Übereinstimmung, Belastungen auf dem Kartenkonto selbst werden nicht verlinkt |
 | **Tests** | `tests/test_finance_prior_balance.py` (14), `tests/test_finance_prior_balance_real_data.py` (18) — alle CPU-only, kein LLM/Embedding im VRAM |
+| **Stand (2026-10-08)** | Alle 56 Live-Statements PASS, `needs_review=0` (14 Failing-Statements durch Daten-Reparatur behoben: 43 Inserts + 1 Delete, keine Engine-Änderung; Beleg + Rollbar: Obsidian `20-wissen/2026-10-08-bot6-finanzkonsistenz-beleg.md`, lokal) |
 
 ---
 

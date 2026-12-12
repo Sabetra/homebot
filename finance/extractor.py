@@ -348,7 +348,13 @@ class FinanceExtractor:
             prior_closing_balance = None
         try:
             report = evaluate_extracted_statement(
-                extracted, prior_closing_balance=prior_closing_balance
+                extracted,
+                prior_closing_balance=prior_closing_balance,
+                account_type=(
+                    extracted.account.account_type
+                    if extracted.account is not None
+                    else None
+                ),
             )
             consistency_dict = report.to_dict()
             consistency_passed = report.status == STATUS_PASSED
@@ -647,18 +653,25 @@ class FinanceExtractor:
             # warning skip (konservativ, kein stiller Pass). Ein Lookup-Fehler
             # darf die Reparatur nicht abbrechen.
             prior_closing_balance: Optional[float] = None
-            try:
-                stmt = self.db.get_statement(statement_id)
-                before_period = header.period_start or (stmt.period_start if stmt else None)
-                if stmt is not None and before_period:
+            stmt = self.db.get_statement(statement_id)
+            # Kontotyp loesen (Kreditkarte vs. Giro) -- die Konsistenz-Engine
+            # waehlt je Kontotyp die passende Saldo-Ketten-Formel.
+            account_type: Optional[str] = None
+            if stmt is not None:
+                try:
+                    account_type = self.db.get_account_type(stmt.account_id)
+                except Exception as exc:
+                    logger.debug("get_account_type skipped: %s", exc)
+            before_period = header.period_start or (stmt.period_start if stmt else None)
+            if stmt is not None and before_period:
+                try:
                     prior_closing_balance = self.db.get_prior_closing_balance(
                         stmt.account_id,
                         before_period,
                         exclude_statement_id=statement_id,
                     )
-            except Exception as exc:
-                logger.debug("Post-repair prior-balance lookup skipped: %s", exc)
-                prior_closing_balance = None
+                except Exception as exc:
+                    logger.debug("Post-repair prior-balance lookup skipped: %s", exc)
             eval_input = {
                 "opening_balance": header.opening_balance,
                 "closing_balance": header.closing_balance,
@@ -667,7 +680,9 @@ class FinanceExtractor:
                 "transactions": tx_major,
             }
             report = evaluate_extracted_statement(
-                eval_input, prior_closing_balance=prior_closing_balance
+                eval_input,
+                prior_closing_balance=prior_closing_balance,
+                account_type=account_type,
             )
             self.db.update_statement_consistency(
                 statement_id,

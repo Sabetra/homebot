@@ -471,3 +471,71 @@ def test_invalid_month_is_reported_without_streamlit_exception():
     assert not app.exception
     assert len(app.error) == 1
     assert "report_scope" not in app.session_state.filtered_state
+
+
+# ---------------------------------------------------------------------------
+# Szenarien (Phase 3 What-if-Engine, SDD_FINANZPLANUNG_PHASE3_2026-11-15.md) — pure helpers
+# ---------------------------------------------------------------------------
+
+def test_scenario_assumption_label_income_delta_pct() -> None:
+    assert finance_tab._scenario_assumption_label("income_delta_pct", {"pct": -20}) == "Einkommen -20.0 %"
+    assert finance_tab._scenario_assumption_label("income_delta_pct", {}) == "Einkommen +0.0 %"
+
+
+def test_scenario_assumption_label_category_monthly_delta() -> None:
+    label = finance_tab._scenario_assumption_label(
+        "category_monthly_delta_cents", {"amount_cents": 5000, "category_name": "Miete"}
+    )
+    assert "/Monat" in label and "(Miete)" in label
+
+    no_cat = finance_tab._scenario_assumption_label("category_monthly_delta_cents", {"amount_cents": -250})
+    assert "(Miete)" not in no_cat
+
+
+def test_scenario_assumption_label_one_off() -> None:
+    expense = finance_tab._scenario_assumption_label(
+        "one_off", {"kind": "expense", "amount_cents": 1000, "due_date": "2026-12-01"}
+    )
+    assert expense.startswith("-") and "am 2026-12-01" in expense
+
+    income = finance_tab._scenario_assumption_label(
+        "one_off", {"kind": "income", "amount_cents": 500, "due_date": "x"}
+    )
+    assert income.startswith("+")
+
+
+def test_scenario_assumption_label_start_balance_override() -> None:
+    label = finance_tab._scenario_assumption_label("start_balance_override", {"balance_cents": -1500})
+    assert label.startswith("Startsaldo ") and "-15.00" in label
+
+
+@pytest.mark.parametrize(
+    ("kind", "params"),
+    [
+        ("unknown_kind", {}),
+        ("income_delta_pct", {"pct": "abc"}),  # ungültiger Wert → Fallback auf Kind-Name
+    ],
+)
+def test_scenario_assumption_label_falls_back_to_kind(kind: str, params: dict) -> None:
+    assert finance_tab._scenario_assumption_label(kind, params) == kind
+
+
+@pytest.mark.parametrize(
+    ("value", "currency", "expected"),
+    [
+        (None, "CHF", "n/a"),
+        (1234.5, "CHF", "CHF 1,234.50"),
+        (-7, "EUR", "EUR -7.00"),
+        ("abc", "CHF", "abc"),
+    ],
+)
+def test_scenario_metric_value_formats(value: object, currency: str, expected: str) -> None:
+    assert finance_tab._scenario_metric_value(value, currency) == expected
+
+
+def test_render_scenarios_tab_is_wired_into_finance_tabs() -> None:
+    import inspect
+
+    source = inspect.getsource(finance_tab.render_finance_tab)
+    assert "finance_ui.tabs.scenarios" in source
+    assert "_render_scenarios_tab" in source

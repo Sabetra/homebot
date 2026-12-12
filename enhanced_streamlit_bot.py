@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import sys
+import atexit
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator, Optional, Tuple
@@ -50,6 +51,18 @@ FINANCE_TAB_ENABLED_BY_POLICY = parse_bool_env("APP_ENABLE_FINANCE_TAB", _FINANC
 # outbound Netzwerk-Traffic (requests/httpx/aiohttp/urllib/socket) auf
 # Prozess-Ebene, ausgenommen Loopback. Idempotent, ~0 ms.
 apply_network_guards()
+
+# P5 (2026-09-25): Scheduler beim Prozessende sauber herunterfahren.
+# Lazy-Import → kein Dependency-Circle, und nur relevant wenn der Scheduler
+# je angelegt wurde (geteilt über agent.scheduler.shutdown_shared_manager).
+def _shutdown_scheduler_at_exit() -> None:
+    try:
+        from agent.scheduler import shutdown_shared_manager
+        shutdown_shared_manager()
+    except Exception as _ex:  # noqa: BLE001 — Exit-Hook darf nie werfen
+        logging.getLogger(__name__).warning("P5: Scheduler-Shutdown: %s", _ex)
+
+atexit.register(_shutdown_scheduler_at_exit)
 
 # Finance tab is optional -- bot still works if the finance stack is missing.
 if FINANCE_TAB_ENABLED_BY_POLICY:
@@ -455,6 +468,16 @@ def initialize_ai() -> bool:
         st.session_state.model_loader = model_loader
         st.session_state.chat_logic = chat_logic
         st.session_state.initialized = True
+
+        # P5 (2026-09-25): Scheduler-Start (idempotent, process-globale
+        # Singleton — Modell-Wechsel/App-Neustart legt denselben Manager
+        # wieder an; der Runner zeigt auf das frischeste Toolkit).
+        try:
+            _tk = getattr(chat_logic, "agent_toolkit", None)
+            if chat_logic is not None and _tk is not None:
+                _tk.start_scheduler()
+        except Exception as _sched_exc:  # noqa: BLE001 — App darf nicht down
+            logger.warning("P5: Scheduler-Start fehlgeschlagen: %s", _sched_exc)
 
         wellbeing_interface = st.session_state.get("wellbeing_interface")
         if wellbeing_interface is not None and _is_wellbeing_interface_compatible(wellbeing_interface):

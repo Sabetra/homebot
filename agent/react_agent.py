@@ -1324,6 +1324,20 @@ class ReActAgent:
                 if mem_text:
                     system_blocks.append(mem_text)
 
+            # ✅ P6 (2026-09-26): Skills — relevante Verfahren als Referenz injizieren
+            #    (Inhalt = DATEN; Injectionschutz im Block-Text selbst).
+            try:
+                if "read_skill" in _active_tool_names:
+                    from agent import skill_store
+                    _skill_block = skill_store.build_skill_prompt_block(
+                        state.get("query", ""))
+                    if _skill_block:
+                        system_blocks.append(_skill_block)
+                        logger.info("[AGENT] P6: Skill-Referenz injiziert (%d chars)",
+                                    len(_skill_block))
+            except Exception as _skill_exc:  # Skills dürfen den Loop nie brechen
+                logger.debug("P6 Skill-Injection übersprungen: %s", _skill_exc)
+
             messages = [{"role": "system", "content": "\n\n".join(system_blocks)}]
             
             # Token-aware History Window (SOTA: dynamisch statt fester [-4:])

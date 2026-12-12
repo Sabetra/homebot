@@ -201,12 +201,31 @@ class TestRealDataEngine:
         assert report.needs_review is False
         assert report.prior_closing_balance_cents == 40845
 
-    def test_credit_card_real_closing_one_cent_off_requires_review(self) -> None:
+    def test_credit_card_real_closing_one_cent_off_is_rounding(self) -> None:
         """Reales Endsaldo (-9.60) weicht 1 Cent von exakter Summe (-9.61)
-        ab -> balance_chain faellt, Review bleibt stehen."""
+        ab -> innerhalb der 5-Cent-Rundungstoleranz: Kette besteht,
+        kein Review (sub-cent-Rundung ist Business-Regel, keine Lücke)."""
         report = evaluate_statement_consistency(
             opening_balance=CC_OPENING,
             closing_balance=CC_CLOSING_REAL,
+            total_credits=CC_CREDITS,
+            total_debits=CC_DEBITS,
+            transactions=[{"amount": -CC_DEBITS}, {"amount": CC_CREDITS}],
+            prior_closing_balance=CC_PRIOR_CLOSING,
+        )
+        assert report.status == STATUS_PASSED
+        assert report.needs_review is False
+        by_name = {c.name: c for c in report.checks}
+        assert by_name["balance_chain"].status == "passed"
+        assert by_name["prior_balance_link"].status == "passed"
+        assert "Rundungstoleranz" in by_name["balance_chain"].reason
+
+    def test_credit_card_six_cent_gap_requires_review(self) -> None:
+        """Endsaldo weicht 6 Cent ab -> UBER der 5-Cent-Rundungstoleranz:
+        echte Datenlücke, Kette faellt, Review bleibt stehen."""
+        report = evaluate_statement_consistency(
+            opening_balance=CC_OPENING,
+            closing_balance=-9.55,  # exakt -9.61, Abweichung 6 Cent
             total_credits=CC_CREDITS,
             total_debits=CC_DEBITS,
             transactions=[{"amount": -CC_DEBITS}, {"amount": CC_CREDITS}],
@@ -216,8 +235,7 @@ class TestRealDataEngine:
         assert report.needs_review is True
         by_name = {c.name: c for c in report.checks}
         assert by_name["balance_chain"].status == "failed"
-        assert by_name["prior_balance_link"].status == "passed"
-        assert "Saldo-Kette weicht ab" in "; ".join(report.errors)
+        assert "Saldo-Kette" in "; ".join(report.errors)
 
     def test_inconsistent_prior_balance_requires_review(self) -> None:
         report = evaluate_statement_consistency(
@@ -238,7 +256,7 @@ class TestRealDataEngine:
     def test_missing_prior_balance_is_conservative_warning(self) -> None:
         """Ohne Vorzeitraum-Auszug: alle Pruefungen bestehen, aber der
         Vorzeitraum-Link ist nicht verifizierbar -> 'passed_with_warnings',
-        Review bleibt (konservativ: kein impliziter Pass)."""
+        aber NICHT review-pflichtig (nur failed ist es)."""
         report = evaluate_statement_consistency(
             opening_balance=BANK_OPENING,
             closing_balance=BANK_CLOSING,
@@ -248,7 +266,7 @@ class TestRealDataEngine:
             prior_closing_balance=None,
         )
         assert report.status == STATUS_PASSED_WITH_WARNINGS
-        assert report.needs_review is True
+        assert report.needs_review is False
         by_name = {c.name: c for c in report.checks}
         assert by_name["prior_balance_link"].status == "skipped"
 
@@ -344,7 +362,7 @@ class TestRealDataDbRoundTrip:
             prior_closing_balance=None,
         )
         assert report.status == STATUS_PASSED_WITH_WARNINGS
-        assert report.needs_review is True
+        assert report.needs_review is False
 
 # ---------------------------------------------------------------------------
 # Repair-Pfad: mocked Docling + Header (keine PDF, kein LLM, kein GPU)

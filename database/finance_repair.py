@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import sqlite3
 import sys
 from datetime import datetime, timezone
@@ -368,18 +369,90 @@ def print_summary(report):
         print(f"  Truth-Chain {kind}: {v['statements']} Statements, {len(v['chain_breaks'])} Brueche")
 
 
+def clear_review_flagged(stmt_ids: list[int], conn: sqlite3.Connection) -> list[tuple[int, str, bool]]:
+    """Klaert needs_review fuer die genannten Statements -- NUR wenn der
+    Konsistenz-Check des Statements PASS ist (gleiche Semantik wie die Engine,
+    s. docs/03_FINANCE_MODULE.md 17.5/17.6). FAIL-Statements bleiben unangetastet.
+
+    Hintergrund: manuelle Inserts (ausserhalb des Import-Pfads) umgehen den
+    Auto-Clear der Engine; dieses Subkommando macht das Cleanup explizit
+    und belegbar.
+    """
+    from finance.consistency import evaluate_statement_consistency
+
+    results: list[tuple[int, str, bool]] = []
+    with conn:
+        for sid in stmt_ids:
+            s = conn.execute("SELECT * FROM statements WHERE id = ?", (sid,)).fetchone()
+            if s is None:
+                results.append((sid, "FEHLT in DB", False))
+                continue
+            ac = conn.execute(
+                "SELECT account_type FROM accounts WHERE id = ?", (s["account_id"],)
+            ).fetchone()
+            txs = conn.execute(
+                "SELECT * FROM transactions WHERE statement_id = ?", (sid,)
+            ).fetchall()
+            rep = evaluate_statement_consistency(
+                opening_balance=s["opening_balance_cents"] / 100.0
+                if s["opening_balance_cents"] is not None
+                else None,
+                closing_balance=s["closing_balance_cents"] / 100.0
+                if s["closing_balance_cents"] is not None
+                else None,
+                transactions=[{"amount": t["amount_cents"] / 100.0} for t in txs],
+                account_type=ac["account_type"] if ac else None,
+            )
+            if rep.passed:
+                conn.execute(
+                    "UPDATE statements SET needs_review = 0, consistency_passed = 1 "
+                    "WHERE id = ?",
+                    (sid,),
+                )
+                results.append((sid, "PASS -> needs_review=0, consistency_passed=1", True))
+            else:
+                errs = "; ".join(rep.errors)[:160]
+                results.append((sid, f"FAIL -> UNVERAENDERT ({errs})", False))
+    return results
+
+
 def main():
     _utf8()
     ap = argparse.ArgumentParser(description="Deterministische PDF<->DB-Reparatur (Finance)")
-    ap.add_argument("--truth", required=True)
+    ap.add_argument("--truth", required=False, help="Ground-Truth JSON (nicht fuer --clear-review)")
     ap.add_argument("--db", required=True)
-    g = ap.add_mutually_exclusive_group(required=True)
+    g = ap.add_mutually_exclusive_group(required=False)
     g.add_argument("--dry-run", action="store_true", help="Nur Report, KEINE DB-Schreibzugriffe")
     g.add_argument("--apply", action="store_true", help="Reparatur atomar anwenden")
     ap.add_argument("--yes-i-have-a-backup", action="store_true", help="Sicherheits-Gate fuer --apply")
     ap.add_argument("--out", default=None, help="Pfad fuer den Repair-Report (JSON)")
+    ap.add_argument(
+        "--clear-review",
+        nargs="+",
+        type=int,
+        metavar="STMT_ID",
+        default=None,
+        help="needs_review der Statements klaeren -- NUR wenn der Konsistenz-Check PASS ist "
+        "(z. B. nach manuellen Inserts). Kein --truth/Mode erforderlich.",
+    )
     args = ap.parse_args()
 
+    if not (args.dry_run or args.apply or args.clear_review):
+        raise SystemExit("ABGELEHNT: --dry-run, --apply oder --clear-review STMT_ID ... angeben")
+
+    if args.clear_review:
+        conn = sqlite3.connect(args.db)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        print("=== CLEAR-REVIEW (nur PASS-Statements) ===")
+        for sid, status, ok in clear_review_flagged(args.clear_review, conn):
+            mark = "OK " if ok else "SKIP"
+            print(f"  [{mark}] stmt {sid}: {status}")
+        conn.close()
+        return 0
+
+    if not args.truth:
+        raise SystemExit("ABGELEHNT: --truth erforderlich (ohne --clear-review)")
     if args.apply and not args.yes_i_have_a_backup:
         raise SystemExit("ABGELEHNT: --apply erfordert --yes-i-have-a-backup")
 
@@ -392,7 +465,10 @@ def main():
     report["chain_validation"] = validate_chain(truth)
     print_summary(report)
 
-    default_out = ROOT + r"\database\finance_repair_report.json"
+    # Default-Report aus dem Repo heraus (enthält reale Bankdaten) -> homebot_backups
+    default_out = r"~\homebot_backups\finance_repair_report.json"
+    default_out = os.path.expanduser(default_out)
+    os.makedirs(os.path.dirname(default_out), exist_ok=True)
     out = args.out or default_out
 
     if args.dry_run:

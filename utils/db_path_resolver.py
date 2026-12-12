@@ -114,7 +114,17 @@ def get_wellbeing_path() -> Path:
 
 
 def get_finance_path() -> Path:
-    """Finance DB under database/ subdirectory."""
+    """Finance DB under database/ subdirectory.
+
+    2026-10-12 AUDIT-FALLE: Diese Datei ist die ALT-KOPIE unter
+    `homebot_dbs` (Stand nur bis 2026-04-30). Die LIVE-Finance-DB, die
+    FinanceTools/FinanceDB lesen, ist `C:\\Users\\bot6\\database\\finance.db`
+    (`finance/db_schema.py::_DEFAULT_DB_PATH`, Override: Env
+    `FINANCE_DB_PATH`). Live-Reads, Audits, Dashboards und Backups NIE ueber
+    diese Funktion — sonst werden still monatelang alte Daten geliefert.
+    Details + Ticket: `docs/03_FINANCE_MODULE.md` §24, `AGENTS.md` §Bekannte
+    Probleme (2026-10-12).
+    """
     return get_db_path("database", "finance.db")
 
 

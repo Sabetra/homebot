@@ -33,10 +33,12 @@ Ergebnis-Semantik (deterministisch):
                                 (fehlende Salden/Summen) -- "unvollständig".
     * ``failed``                Mindestens eine Prüfung ist fehlgeschlagen.
 
-    ``needs_review`` ist True für jeden Zustand außer ``passed`` -- also
-    sowohl für ``failed`` als auch für ``passed_with_warnings`` (incomplete).
-    Damit werden weder Fehlimporte noch nicht prüfbare Importe stillschweigend
-    durchgewunken.
+    ``needs_review`` ist True NUR für ``failed``.
+    ``passed_with_warnings`` (übersprungene Prüfungen wegen fehlender Daten)
+    wird NICHT als review-pflichtig markiert -- die Salden-Checks sind
+    weiterhin über ``consistency_passed = 0`` erkennbar.
+    Damit blockieren nicht prüfbare Header-Totalen nicht die gesamte
+    Review-Pipeline; echte Fehler (failed) bleiben review-pflichtig.
 """
 
 from __future__ import annotations
@@ -62,6 +64,23 @@ CHECK_PRIOR_BALANCE_LINK = "prior_balance_link"
 CHECK_STATUS_PASSED = "passed"
 CHECK_STATUS_FAILED = "failed"
 CHECK_STATUS_SKIPPED = "skipped"
+
+# ---------------------------------------------------------------------------
+# Rundungstoleranz für die Saldo-Kette (balance_chain)
+# ---------------------------------------------------------------------------
+# Banken rechnen den Endsaldo aus den einzelnen Buchungen auf, runden dabei
+# aber jede Buchung sub-cent (z. B. Umlagen, Provisionen, Umrechnungskurse)
+# getrennt auf. Die Summe der gerundeten Buchungen weicht daher um wenige
+# Cents vom ausgewiesenen Endsaldo ab -- ein legitimes Artefakt, kein Daten-
+# fehler. Die Toleranz deckt dieses Rundungsdrift ab.
+#
+# Wert ist datenbasiert kalibriert (Live-DB, 56 Auszüge, 07.10.2026):
+#   25 Auszüge exakt, 17 mit 1-5 Cent Abweichung (Rundung), dann eine Lücke
+#   bis zur kleinsten ECHTEN Datenlücke von 499 Cent. Es existiert kein
+#   Auszug im Band 6-498 Cent. 5 Cent hat damit einen ~100x-Sicherheits-
+#   abstand zur kleinsten echten Lücke und fängt alle beobachteten
+#   Rundungsfälle ein.
+BALANCE_CHAIN_ROUNDING_TOLERANCE_CENTS = 5
 
 
 # ---------------------------------------------------------------------------
@@ -200,6 +219,19 @@ def _magnitude_cents(value: Any) -> int:
     return abs(to_cents(value))
 
 
+def _balance_chain_formula(account_type: Optional[str]) -> str:
+    """Saldo-Kettenformel für den Kontotyp (Single Source of Truth).
+
+    checking   (Girokonto):  opening + credits − debits == closing
+    credit_card(Kreditkarte): opening − credits + debits == closing
+                             (Käufe sind negativ, Zahlungseingänge positiv —
+                              Kreditkarten-Konvention, vgl. extractor.py:91)
+    Unbekannte Kontotypen:  checking-Konvention (konservativ, wie bisher).
+    """
+    normalized = (account_type or "").strip().lower()
+    return "credit_card" if normalized == "credit_card" else "checking"
+
+
 # ---------------------------------------------------------------------------
 # Haupt-API
 # ---------------------------------------------------------------------------
@@ -213,6 +245,7 @@ def evaluate_statement_consistency(
     total_debits: Optional[float] = None,
     transactions: Optional[Sequence[Any]] = None,
     prior_closing_balance: Optional[float] = None,
+    account_type: Optional[str] = None,
 ) -> ConsistencyReport:
     """Führt die deterministischen Konsistenzprüfungen für einen Auszug aus.
 
@@ -224,10 +257,14 @@ def evaluate_statement_consistency(
         transactions          Buchungen (Object mit ``.amount`` oder Dict).
         prior_closing_balance Endsaldo des vorherigen Auszugs (signed),
                               falls vorhanden.
+        account_type          Kontotyp (``checking`` / ``credit_card``) —
+                              steuert die Saldo-Kettenformel. Ohne Angabe
+                              wird die checking-Konvention verwendet.
 
     Returns:
         ConsistencyReport -- deterministisch, Cents-genau, ohne Seiteneffekte.
     """
+    chain_kind = _balance_chain_formula(account_type)
     credits, debits = _split_credits_debits(transactions)
     checks: List[ConsistencyCheckResult] = []
 
@@ -301,11 +338,39 @@ def evaluate_statement_consistency(
             )
         )
 
-    # -- 3) Saldo-Kette: opening + credits - debits == closing --------------
+    # -- 3) Saldo-Kette (kontoartenabhängige Formel) ----------------------
+    #    checking:    opening + credits − debits == closing
+    #    credit_card: opening − credits + debits == closing  (CC-Konvention)
     if opening_balance is not None and closing_balance is not None:
-        computed_closing = to_cents(opening_balance) + credits - debits
+        opening_cents = to_cents(opening_balance)
+        if chain_kind == "credit_card":
+            computed_closing = opening_cents - credits + debits
+            reason_ok = (
+                "Saldo-Kette (Kreditkarte) stimmt: {o} - {c} + {d} = {r}."
+            )
+            reason_bad = (
+                "Saldo-Kette (Kreditkarte) weicht ab: {o} - {c} + {d} = {r}, "
+                "ausgewiesener Endsaldo ist {stated}."
+            )
+        else:
+            computed_closing = opening_cents + credits - debits
+            reason_ok = (
+                "Saldo-Kette stimmt: {o} + {c} - {d} = {r}."
+            )
+            reason_bad = (
+                "Saldo-Kette weicht ab: {o} + {c} - {d} = {r}, "
+                "ausgewiesener Endsaldo ist {stated}."
+            )
         stated_closing = to_cents(closing_balance)
-        if computed_closing == stated_closing:
+        chain_delta = abs(computed_closing - stated_closing)
+        if chain_delta <= BALANCE_CHAIN_ROUNDING_TOLERANCE_CENTS:
+            rounding_note = ""
+            if chain_delta:
+                rounding_note = (
+                    " (Abweichung {d} Cent innerhalb der "
+                    "Rundungstoleranz von {t} Cent -- sub-cent-Rundung "
+                    "der einzelnen Buchungen.)"
+                ).format(d=chain_delta, t=BALANCE_CHAIN_ROUNDING_TOLERANCE_CENTS)
             checks.append(
                 ConsistencyCheckResult(
                     name=CHECK_BALANCE_CHAIN,
@@ -313,12 +378,13 @@ def evaluate_statement_consistency(
                     expected_cents=computed_closing,
                     actual_cents=stated_closing,
                     reason=(
-                        "Saldo-Kette stimmt: {o} + {c} - {d} = {r}."
-                    ).format(
-                        o=_fmt_cents(to_cents(opening_balance)),
-                        c=_fmt_cents(credits),
-                        d=_fmt_cents(debits),
-                        r=_fmt_cents(computed_closing),
+                        reason_ok.format(
+                            o=_fmt_cents(opening_cents),
+                            c=_fmt_cents(credits),
+                            d=_fmt_cents(debits),
+                            r=_fmt_cents(computed_closing),
+                        )
+                        + rounding_note
                     ),
                 )
             )
@@ -329,11 +395,8 @@ def evaluate_statement_consistency(
                     status=CHECK_STATUS_FAILED,
                     expected_cents=computed_closing,
                     actual_cents=stated_closing,
-                    reason=(
-                        "Saldo-Kette weicht ab: {o} + {c} - {d} = {r}, "
-                        "ausgewiesener Endsaldo ist {stated}."
-                    ).format(
-                        o=_fmt_cents(to_cents(opening_balance)),
+                    reason=reason_bad.format(
+                        o=_fmt_cents(opening_cents),
                         c=_fmt_cents(credits),
                         d=_fmt_cents(debits),
                         r=_fmt_cents(computed_closing),
@@ -407,7 +470,7 @@ def evaluate_statement_consistency(
 
     return ConsistencyReport(
         status=status,
-        needs_review=status != STATUS_PASSED,
+        needs_review=(status == STATUS_FAILED),
         checks=tuple(checks),
         prior_closing_balance_cents=prior_cents,
     )
@@ -417,6 +480,7 @@ def evaluate_extracted_statement(
     statement: Any,
     *,
     prior_closing_balance: Optional[float] = None,
+    account_type: Optional[str] = None,
 ) -> ConsistencyReport:
     """Duck-typing-Adapter für extrahierte Statement-Objekte.
 
@@ -433,6 +497,16 @@ def evaluate_extracted_statement(
             return getattr(statement, key, default)
 
     transactions = get("transactions", None)
+    # Kontotyp bestimmen: expliziter Parameter > Statement.account.account_type
+    # > None (konservative checking-Konvention).
+    resolved_account_type: Optional[str] = account_type
+    if resolved_account_type is None:
+        acct = get("account", None)
+        if acct is not None:
+            if isinstance(acct, Mapping):
+                resolved_account_type = acct.get("account_type", None)
+            else:
+                resolved_account_type = getattr(acct, "account_type", None)
     return evaluate_statement_consistency(
         opening_balance=get("opening_balance", None),
         closing_balance=get("closing_balance", None),
@@ -440,6 +514,7 @@ def evaluate_extracted_statement(
         total_debits=get("total_debits", None),
         transactions=transactions,
         prior_closing_balance=prior_closing_balance,
+        account_type=resolved_account_type,
     )
 
 
