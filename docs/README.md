@@ -1,9 +1,9 @@
-<!-- last-verified: 2026-09-16 -->
+<!-- last-verified: 2026-12-12 -->
 
 # Dokumentation – Index (Konsolidiert)
 
 Zweck: Zentrale Übersicht aller aktuellen Projekt-Dokumentationen.
-Stand: 2026-09-16 (Aktualitätsprüfung; Doku-Audit 2026-08-20)
+Stand: 2026-12-12 (Aktualitätsprüfung; Doku-Audit 2026-08-20)
 
 ---
 
@@ -26,6 +26,7 @@ Stand: 2026-09-16 (Aktualitätsprüfung; Doku-Audit 2026-08-20)
 | [05_DEVELOPER_GUIDE.md](05_DEVELOPER_GUIDE.md) | Entwickler-Setup, Testing, Debugging |
 | [06_CONTEXT_ENGINEERING_SOTA.md](06_CONTEXT_ENGINEERING_SOTA.md) | Context Engineering SOTA — LLM-Kontext-Optimierung |
 | [08_WELLBEING_MODULE_OPTIMIZATION.md](08_WELLBEING_MODULE_OPTIMIZATION.md) | Wellbeing-Modul: Safety, Identity, Datenlebenszyklus, Persistenz, i18n und LangGraph |
+| [10_AGENT_SUBSYSTEMS.md](10_AGENT_SUBSYSTEMS.md) | Agent-Subsysteme seit 1.0.0: Backend-Auswahl, Session-Store, Skill-Store, Subagent-Worker, Tool-Reliability, Vault-Memory, Browser-Tool, Scheduler, Finanz-Szenarien, Offsite-Skripte (API, Konfiguration, Grenzen) |
 | [14_KG_COMMUNITY_DETECTION_IMPLEMENTATION.md](14_KG_COMMUNITY_DETECTION_IMPLEMENTATION.md) | KG Community Detection: eigenstaendige Implementierung und Tests; produktive Integration noch offen |
 | [15_STREAMING_ARCHITECTURE.md](15_STREAMING_ARCHITECTURE.md) | Normaler Chat: typisierte Events, Token-Streaming, Cancellation und atomare Persistenz |
 | [16_DEPENDENCY_SCANNER.md](16_DEPENDENCY_SCANNER.md) | Dependency Vulnerability Scanner: lokaler, privacy-preserving Security-Scan für Python-Dependencies |

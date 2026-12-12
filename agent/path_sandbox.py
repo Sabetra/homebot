@@ -282,6 +282,24 @@ class PathSandbox:
                 f"Symlink-Zugriff verboten (Security): {path}"
             )
 
+    @staticmethod
+    def _realpath(path: Path) -> Path:
+        """``resolve(strict=True)`` mit fail-closed Übersetzung.
+
+        OS-Zugriffsfehler (Windows: geschützte Systemverzeichnisse wie
+        ``C:\\Windows\\System32\\config``, Unix: fehlende Rechte) dürfen nicht
+        als PermissionError/OSError aus der Validierung ausbrechen — Aufrufer
+        fangen ``PathSandboxError`` und erwarten dort *jede* Ablehnung. Ein
+        nicht auflösbarer Pfad ist per Definition kein zulässiges Lese- oder
+        Schreibziel, also Ablehnung gleicher Art.
+        """
+        try:
+            return path.resolve(strict=True)
+        except OSError as exc:
+            raise PathSandboxError(
+                f"Pfad nicht auflösbar (Zugriff verweigert): {path} ({exc})"
+            ) from exc
+
     def resolve(self, user_path: str, *, must_exist: bool) -> Path:
         """Validiert + normalisiert einen vom LLM gelieferten Pfad.
 
@@ -307,7 +325,7 @@ class PathSandbox:
                 raise PathSandboxError(f"Datei existiert nicht: {raw}")
             # SOTA: Symlink-Check VOR Resolution
             self._check_symlink(raw)
-            real = raw.resolve(strict=True)
+            real = self._realpath(raw)
             if not self._is_within(real):
                 raise PathSandboxError(
                     f"Pfad ausserhalb der Sandbox (Base: {[str(b) for b in self.policy.base_dirs]}): {real}"
@@ -324,7 +342,7 @@ class PathSandbox:
             anchor = parent
             while not anchor.exists():
                 anchor = anchor.parent
-            anchor_real = anchor.resolve(strict=True)
+            anchor_real = self._realpath(anchor)
             if not self._is_within(anchor_real):
                 raise PathSandboxError(
                     f"Schreibziel ausserhalb der Sandbox: {raw} (Anchor: {anchor_real})"
@@ -332,7 +350,7 @@ class PathSandbox:
             # Eltern noch nicht erstellen — das macht der Aufrufer bewusst.
             return (anchor_real / raw.relative_to(anchor)).resolve(strict=False)
 
-        parent_real = parent.resolve(strict=True)
+        parent_real = self._realpath(parent)
         if not self._is_within(parent_real):
             raise PathSandboxError(
                 f"Schreibziel ausserhalb der Sandbox: {raw} (Parent: {parent_real})"

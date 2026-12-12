@@ -316,4 +316,19 @@ Die frueher hier aufgefuehrten `RAG_*`-Schalter sind im aktiven Code nicht imple
 
 ---
 
+## 10. AGENT SUBSYSTEMS (seit Release 1.0.0)
+
+Zwölf Module sind nach `1.0.0` dazugekommen und in dieser Datei noch nicht
+im Detail beschrieben: `agent/llm_backend.py`, `agent/session_store.py`,
+`agent/skill_store.py`, `agent/subagent.py`, `agent/tool_reliability.py`,
+`agent/vault_memory.py`, `agent/browser_tool.py`, `agent/scheduler.py`,
+`finance/scenarios.py` sowie die Offsite-/Router-Skripte unter `scripts/`.
+
+Kanonische Karte (API, Konfiguration, deklarierte Grenzen):
+[`10_AGENT_SUBSYSTEMS.md`](10_AGENT_SUBSYSTEMS.md). Verkabelung wie üblich über
+`agent/react_agent.py`, `agent_toolkit.py` und `agent/tool_schemas.py`;
+Querschnitt der Umgebungsvariablen (`APP_*`, `LMSTUDIO_*`) ebendort.
+
+---
+
 *Fuer Aenderungen an der Architektur, dieses Dokument aktualisieren.*

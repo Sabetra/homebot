@@ -29,6 +29,33 @@ from agent.path_sandbox import (
 import pytest
 
 
+def _symlinks_possible() -> bool:
+    """Darf dieser Prozess Symlinks anlegen?
+
+    Windows verlangt dafür SeCreateLinkPrivilege (Administrator oder
+    aktivierte Entwicklermodus-Option). Ohne dieses Recht schlägt schon der
+    Aufbau der Symlink-Tests fehl (WinError 1314) — die Prüfung wäre ohne
+    Recht inhaltsleer. Deshalb skip statt fail: das Release-Gate bleibt auf
+    einer normalen Worker-Box grün, auf Linux/Dev-Mode-Boxen prüft es weiter.
+    """
+    probe = tempfile.mkdtemp(prefix="symlink_probe_")
+    try:
+        target = Path(probe) / "target.txt"
+        target.write_text("x", encoding="utf-8")
+        (Path(probe) / "link.txt").symlink_to(target.name)
+        return True
+    except OSError:
+        return False
+    finally:
+        shutil.rmtree(probe, ignore_errors=True)
+
+
+SYMLINKS_POSSIBLE = _symlinks_possible()
+_symlink_skip_reason = (
+    "Symlink-Rechte fehlen (Windows: Administrator oder Entwicklermodus)"
+)
+
+
 class TestPathSandboxSOTA:
     """Test-Suite für SOTA Path-Sandbox-Features."""
 
@@ -46,6 +73,7 @@ class TestPathSandboxSOTA:
     # Symlink-Rejection Tests
     # ------------------------------------------------------------------
 
+    @pytest.mark.skipif(not SYMLINKS_POSSIBLE, reason=_symlink_skip_reason)
     def test_symlink_rejection_basic(self):
         """Symlinks außerhalb des Workspace werden abgewiesen."""
         outside_file = tempfile.NamedTemporaryFile(delete=False, suffix=".txt")
@@ -63,6 +91,7 @@ class TestPathSandboxSOTA:
             if symlink_path.exists():
                 symlink_path.unlink()
 
+    @pytest.mark.skipif(not SYMLINKS_POSSIBLE, reason=_symlink_skip_reason)
     def test_symlink_directory_rejection(self):
         """Symlink-Verzeichnisse werden ebenfalls abgewiesen."""
         outside_dir = tempfile.mkdtemp(prefix="outside_")

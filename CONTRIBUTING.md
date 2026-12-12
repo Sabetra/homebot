@@ -46,6 +46,30 @@ pip install -r requirements-dev.txt   # optional, Dev/Doku-Stack
    Lizenz-Gate + deterministische Release-Gate (ca. 65 s) aus und blockt bei
    Rot. Autosave (`HOMEBOT_AUTOSAVE=1`) wird nie blockiert.
 
+### Gate-Umgebung (Windows) — schonender Einstieg
+- **Hooks sind pro Clone zu aktivieren:** `git config core.hooksPath .githooks`.
+  Ohne diese Einstellung läuft kein einziges Gate, weil die Hooks versioniert
+  in `.githooks/` liegen und nicht in `.git/hooks/`.
+- **Lauffähige Venv wählen:** die Hooks und `scripts/run_pytest_venv.ps1`
+  probieren Kandidaten durch; die erste *existierende* Venv ist nicht die
+  richtige. Eine dünn ausgebaute `.venv` im Clone liefert scheinbare
+  Sammel-Fehler (Import-/Fixturfehler in grosser Zahl). Explizit setzen:
+  `HOMEBOT_PYTHON=<venv>/Scripts/python.exe` (Hooks) bzw.
+  `HOMEBOT_VENV=<venv-Ordner>` (`run_pytest_venv.ps1`,
+  `scripts/generate_licenses.py`, `scripts/check_licenses.py` auch per
+  `--venv`).
+- **Test-Temp:** pytest 9 kennt `basetemp` nicht mehr als `pytest.ini`-Option —
+  ein Eintrag dort wird nur als "Unknown config option" gemeldet und
+  ignoriert. Das Release-Gate übergibt das Ziel zur Laufzeit
+  (`scripts/run_release_quality_gate.py::_pytest_basetemp()`). Manuelle Läufe
+  selbst setzen: `python -m pytest tests/ -q --basetemp=<ziel>`.
+- **Lizenzgenerator gegen die Produktiv-Venv:** `HOMEBOT_VENV=<venv> python
+  scripts/generate_licenses.py`. Andernfalls schrumpft `LICENSES.md` auf die
+  Pakete der dünnen Venv und das `--strict`-Gate verliert seine Aussage.
+- **Symlink-Tests:** Tests, die Symlinks anlegen, überspringen sich ohne
+  Symlink-Recht (Windows: Administrator oder Entwicklermodus) und machen das
+  Gate auf einer normalen Worker-Box nicht rot.
+
 ## Dateiintegrität
 - **Niemals** eine Datei > ~300 Zeilen vollständig neu ausgeben (Korruptionsrisiko).
   Stattdessen gezielte Suchen/Ersetzen auf exakt zitiertem Altstand.

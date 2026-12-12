@@ -117,6 +117,7 @@ User Input -> Semantic Router -> [SIMPLE | PLAN_EXECUTE | REACT]
 | `05_DEVELOPER_GUIDE.md` | Setup, testing, debugging | When starting development |
 | `06_CONTEXT_ENGINEERING_SOTA.md` | Context engineering guide for LLM workflows | When optimizing LLM context usage |
 | `08_WELLBEING_MODULE_OPTIMIZATION.md` | Wellbeing-Modul: Safety, Identity, Datenlebenszyklus, Persistenz und SOTA-Fixes | Bei Änderungen am Wellbeing-Modul |
+| `10_AGENT_SUBSYSTEMS.md` | Agent-Subsysteme seit 1.0.0 (Backend-Auswahl, Session-/Skill-Store, Subagent, Tool-Reliability, Vault-Memory, Browser, Scheduler, Finanz-Szenarien, Offsite): API, Konfiguration, deklarierte Grenzen | Bei Arbeit an `agent/*`-Subsystemen oder neuen Tools |
 | `14_KG_COMMUNITY_DETECTION_IMPLEMENTATION.md` | Standalone Community Detection/Subgraph Retrieval; produktive Verdrahtung offen | Bei KG-Community-Arbeit |
 | `15_STREAMING_ARCHITECTURE.md` | Typed chat events, route behavior, cancellation and persistence | When modifying normal chat streaming |
 | `16_DEPENDENCY_SCANNER.md` | Dependency Vulnerability Scanner: OSV-Scan + CISA KEV / FIRST EPSS-Risiko-Priorisierung (P0–P3) | Bei Security-Audits |

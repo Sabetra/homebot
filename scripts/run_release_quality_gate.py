@@ -24,6 +24,23 @@ class GateStep:
     report_path: Optional[Path] = None
 
 
+def _pytest_basetemp() -> str:
+    """Base-Temp für pytest, zur Laufzeit gesetzt (pytest 9 braucht das so).
+
+    pytest 9 hat die ini-Option ``basetemp`` entfernt; ein Eintrag in
+    ``pytest.ini`` wird mit "Unknown config option" quittiert und ignoriert.
+    Ohne Übergabe fällt pytest in den System-Temp (``C:\\Temp``) zurück — dort
+    hat es schon ENOSPC-Commit-Abbrüche gegeben, und seit einem Windows-Update
+    ``PermissionError [WinError 5]`` auf ``pytest-of-<user>`` (683 Scheinfehler
+    im Gate). F:\\ hat >400 GB und ist erste Wahl; fehlt das Laufwerk, wird
+    repo-integ ausgewichen statt das Gate hart abbrechen zu lassen.
+    """
+    primary = Path("F:/pytest-tmp")
+    if primary.parent.exists():  # Laufwerk F: ist eingebunden
+        return str(primary)
+    return str(ROOT / "monitoring" / "tmp" / "pytest-tmp")
+
+
 def _build_steps(args: argparse.Namespace, run_id: str) -> List[GateStep]:
     python = sys.executable
     report_root = Path("monitoring") / "release_quality" / run_id
@@ -43,6 +60,8 @@ def _build_steps(args: argparse.Namespace, run_id: str) -> List[GateStep]:
                         "--no-header",
                         "-p",
                         "no:cacheprovider",
+                        "--basetemp",
+                        _pytest_basetemp(),
                     ],
                 ),
                 GateStep(
